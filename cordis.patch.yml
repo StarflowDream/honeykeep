@@ -1,0 +1,4 @@
+# dsh-honeykeep 的 loader 补丁（由 profile bundle 引入）
+- insert:
+    - id: dsh-honeykeep
+      name: dsh-honeykeep

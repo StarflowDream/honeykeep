@@ -1,0 +1,77 @@
+# 蜜藏 Honeykeep
+
+自有的长期记忆库：SQLite 存储 + 关键词 / 语义向量 / 混合检索 + 写入查重合并 + 项目全景。
+可作为 DSH（DeepSeek Harness）插件使用，也可单独当 CLI 用。
+
+**代码与数据完全分离**：仓库只含源码/测试；数据库、向量缓存、嵌入模型运行时都在数据目录（默认 `~/.dsh/honeykeep`，可用 `HONEYKEEP_HOME` 改）。仓库不含任何个人记忆。
+
+## 依赖
+
+- Node.js ≥ 24（用内置 `node:sqlite`，无需 npm 依赖）
+- 可选：语义检索需要本机有一份 transformers.js(bge-small-zh-v1.5 ONNX) 运行时（见下）
+
+## 安装（DSH 插件）
+
+1. 把本目录放到 `~/.dsh/plugins-src/dsh-honeykeep`（或任意路径）。
+2. profile 的 `package.json`：`dependencies` 加 `"dsh-honeykeep": "file:<path>"`，`dsh.profile.bundles` 加 `"dsh-honeykeep"`。
+3. 重启/重载后：工具 `memory_search` / `memory_read` / `memory_remember` / `memory_update` / `memory_archive` / `memory_project` 可用（重名时自动退为 `ownmem_*`）。
+
+## CLI 用法
+
+```bash
+node lib/memory.mjs stats
+node lib/memory.mjs search "蓝色茶壶" [--level fact,lesson] [--project X] [--k 10] [--status active|archived|all]
+node lib/memory.mjs search "换一种说法" --semantic --k 5
+node lib/memory.mjs search "混合" --hybrid --k 5
+node lib/memory.mjs remember --level fact --project 示范项目 --content "..." --keywords "a,b" [--importance 1] [--title ...] [--subcategory overview]
+node lib/memory.mjs read <id>
+node lib/memory.mjs update <id> [--content ...] [--status active|stale|archived] [--importance N] [--keywords "a,b"]
+node lib/memory.mjs archive <id>
+node lib/memory.mjs project <项目名> [--k 20] [--json]
+node lib/memory.mjs list [--status active]
+node lib/memory.mjs import <meow-memory.db>        # 可选：从旧 meow 记忆库一次性导入
+```
+
+`bin` 里也注册了 `honeykeep` 命令；Windows 下直接 `node lib/memory.mjs ...` 最省事。
+
+## 数据与配置（都在代码之外）
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `HONEYKEEP_HOME` | `~/.dsh/honeykeep` | 数据根：`memory.db`、`memory-vec/vectors.json`、`memory-dream-report.md` |
+| `HONEYKEEP_DB` / `MEMORY_DB` | `$HONEYKEEP_HOME/memory.db` | 直接指定 SQLite 文件（测试用） |
+| `HONEYKEEP_VEC_DIR` / `MEMORY_VEC_DIR` | `$HONEYKEEP_HOME/memory-vec` | 向量缓存目录 |
+| `HONEYKEEP_EMBED_DIR` / `MEOW_EMBED_DIR` | `$HONEYKEEP_HOME/embed-runtime` | transformers.js + bge-small-zh-v1.5 运行时目录（可选） |
+| `DSH_HOME` | `~/.dsh` | DSH 根目录（插件日志在 `$DSH_HOME/state/honeykeep/register.log`） |
+
+**语义检索（可选）**：把 `@huggingface/transformers`（v3，含 onnxruntime-node）安装到 `$HONEYKEEP_EMBED_DIR/node_modules`，并把 `Xenova/bge-small-zh-v1.5` 的 onnx 模型放到 `$HONEYKEEP_EMBED_DIR/models/Xenova/bge-small-zh-v1.5`；没有它时语义/混合检索自动退回只用关键词，不报错。模型与运行时体积较大，**不入库**。
+
+## 记忆模型
+
+- 七层 `level`：`soul, user, project, fact, lesson, topic, rules`
+- 字段：`title / content / importance(1–4) / keywords[] / status(active|stale|archived) / project / subcategory / goal / corrected / replaced_by / refuted_by / last_verified_at / created_at / updated_at`
+- `memory_events`：只追加的 `upsert / update / archive` 事件。
+- **写入查重合并（保守版）**：同 `level` 同 `project`、内容归一（空白折叠）后完全相同 → 复用旧 id，关键词并集，importance 取大，记 `update {from:'remember-dedupe'}`；不自动合并近重复（交给 dream 扫描报告）。
+- `replaces`：写新条时把旧 id 归档并 `replaced_by` 指回新条。
+- **memory_project**：给一个 project，active 条按 `project` 级 `overview → structure → decisions → ops → todo` 优先、再按 importance/updated_at 排出的只读全景。
+- **dream-lite（`lib/memory-dream.mjs`）**：只读扫描「完全相同 / 语义近重复（需向量）/ 标签分布」，产报告；不改库不删条。
+
+## 测试
+
+```bash
+node --test test/
+```
+
+测试只用临时 `HONEYKEEP_HOME`（空库），不碰 `~/.dsh/honeykeep`；覆盖：空目录初始化、CRUD、写入查重合并、不同项目/层级不合并、replaces、update/archive、memory_project、memory-hit、dream 扫描不崩、插件注册 6 工具。
+
+## 已知限制 / 未验证
+
+- 语义/混合检索只在作者机器上验证过（bge-small-zh-v1.5，冷 2.5s / 暖 0.7s）；**干净环境的语义路径没有端到端跑过**（需要先装可选运行时）。关键词/结构/插件层在临时 HOME 下过了 node:test。
+- `dsh.compatibility` 里只标了 `0.3.0-rc.1`；别的 DSH 版本未验证。
+- 从 meow 导入（`import`）是过渡功能，依赖旧 meow SQLite 七表结构。
+- 语义检索只覆盖 active 条；向量文件 16MB 量级，不入库。
+- 没有认证/多人隔离/并发写锁：单人本地工具。
+
+## 许可
+
+MIT（见 `LICENSE`）。设计来源：自己的需求与实验；早期数据模型参考了 meow-memory 的七层记忆（未包含其代码）。

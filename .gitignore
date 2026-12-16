@@ -1,0 +1,14 @@
+node_modules/
+# 数据/运行时 —— 一律不入库
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+memory-vec/
+vectors.json
+embed-runtime/
+*.log
+memory-dream-report.md
+tmp/
+DSH_HOME*/
+.DS_Store

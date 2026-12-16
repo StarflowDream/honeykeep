@@ -1,0 +1,32 @@
+{
+  "name": "dsh-honeykeep",
+  "version": "0.1.0",
+  "description": "Honeykeep 蜜藏 — 自有长期记忆库：SQLite 存储 + 关键词/语义/混合检索 + 写入查重合并 + 项目全景 + DSH 插件与 CLI",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./memory": "./lib/memory.mjs",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "honeykeep": "./lib/memory.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/honeykeep.test.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "compatibility": {
+      "dshReleases": {
+        "0.3.0-rc.1": "compatible"
+      }
+    }
+  }
+}
