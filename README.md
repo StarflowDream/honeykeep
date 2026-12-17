@@ -50,7 +50,9 @@ node lib/memory.mjs import <meow-memory.db>        # 可选：从旧 meow 记忆
 
 - 七层 `level`：`soul, user, project, fact, lesson, topic, rules`
 - 字段：`title / content / importance(1–4) / keywords[] / status(active|stale|archived) / project / subcategory / goal / corrected / replaced_by / refuted_by / last_verified_at / created_at / updated_at`
-- `memory_events`：只追加的 `upsert / update / archive` 事件。
+- 2026-12-17 P0 ②-④ 增量可空列：`provenance / scope / valid_until / review_by`（旧库开库幂等 ALTER，不重写旧行）；新表 `memory_evidence`（指针 + ≤240 字短摘录 + sha256）与 `memory_relations`（replaces/refutes/conflicts_with）。
+- `memory_events`：只追加的 `upsert / update / archive` 事件；update/archive 带 `before/after` 快照。
+- 读取默认只取现行（active 且未过期、未被取代/反驳）；`status:'all'` 才带 `freshness/reviewDue` 标签并排后面；`review_by` 到期只提醒不失效；`stats()`/dream 给只读到期/复核候选计数。`memory_remember` 接受 `provenance/evidence/scope/valid_until/review_by/refutes/conflicts_with`；`memory_read` 返回分层元数据、证据指针与关系；详见 `docs/MEMORY-UPGRADE.md` §9。
 - **写入查重合并（保守版）**：同 `level` 同 `project`、内容归一（空白折叠）后完全相同 → 复用旧 id，关键词并集，importance 取大，记 `update {from:'remember-dedupe'}`；不自动合并近重复（交给 dream 扫描报告）。
 - `replaces`：写新条时把旧 id 归档并 `replaced_by` 指回新条。
 - **memory_project**：给一个 project，active 条按 `project` 级 `overview → structure → decisions → ops → todo` 优先、再按 importance/updated_at 排出的只读全景。
@@ -59,7 +61,7 @@ node lib/memory.mjs import <meow-memory.db>        # 可选：从旧 meow 记忆
 ## 测试
 
 ```bash
-node --test                      # 自动发现：9 项单元测试 + live-copy-drill 无参空跑
+node --test                      # 自动发现：18 项单元测试 + live-copy-drill 无参空跑
 node --test test/honeykeep.test.mjs
 ```
 

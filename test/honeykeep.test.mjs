@@ -4,6 +4,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import crypto from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'honeykeep-test-'))
 process.env.HONEYKEEP_HOME = home
@@ -133,6 +135,353 @@ test('memory_search 空结果优雅返回 count:0 / results:[]（keyword 与 hyb
     assert.equal(r.count, 0)
     assert.deepEqual(r.results, [])
   }
+})
+
+// ---------------------------------------------------------------------------
+// 2026-12-17 P0 ②-④：迁移、证据/来源、时效/复核、关系/事务/乐观锁
+// ---------------------------------------------------------------------------
+function shaFile(file) { return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') }
+
+test('迁移：旧 18 列 schema fixture → 幂等补列/建表，旧 id/内容/事件不变；新库 DDL 完整', () => {
+  const legacy = path.join(home, 'legacy-schema.db')
+  {
+    const db = new DatabaseSync(legacy)
+    db.exec(`CREATE TABLE memories (
+      id TEXT PRIMARY KEY, level TEXT NOT NULL, title TEXT, content TEXT NOT NULL,
+      importance INTEGER NOT NULL DEFAULT 1, keywords TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'active', project TEXT, subcategory TEXT, goal TEXT,
+      source_session TEXT, corrected INTEGER DEFAULT 0, replaced_by TEXT, refuted_by TEXT,
+      edit_history TEXT, created_at INTEGER, updated_at INTEGER, last_verified_at INTEGER
+    )`)
+    db.exec(`CREATE TABLE memory_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, op TEXT NOT NULL, id TEXT NOT NULL, payload TEXT)`)
+    db.prepare(`INSERT INTO memories (id,level,title,content,importance,keywords,status,project,source_session,corrected,created_at,updated_at,last_verified_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run('old-1', 'fact', '旧条标题', '旧条正文：蓝色茶壶在窗台。', 2, JSON.stringify(['旧词', '蓝色茶壶']), 'active', '旧项目', 'legacy', 0, 1000, 2000, 1500)
+    db.prepare('INSERT INTO memory_events (ts,op,id,payload) VALUES (?,?,?,?)').run('2026-01-01T00:00:00.000Z', 'upsert', 'old-1', '{"level":"fact","from":"legacy"}')
+    db.close()
+  }
+  const s1 = m.stats(legacy)
+  assert.equal(s1.total, 1)
+  assert.equal(s1.events, 1)
+  assert.equal(s1.unknownProvenance, 1)
+  assert.equal(s1.evidence, 0)
+  assert.equal(s1.relations, 0)
+  // 幂等：再开一次不重复/不报错
+  const s2 = m.stats(legacy)
+  assert.equal(s2.total, 1)
+  assert.equal(s2.events, 1)
+  {
+    const db = new DatabaseSync(legacy, { readOnly: true })
+    const cols = db.prepare('PRAGMA table_info(memories)').all().map((c) => c.name)
+    for (const c of ['provenance', 'scope', 'valid_until', 'review_by']) assert.ok(cols.includes(c), 'missing col ' + c)
+    assert.equal(cols.length, 22)
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => r.name)
+    for (const t of ['memories', 'memory_events', 'memory_evidence', 'memory_relations']) assert.ok(tables.includes(t), 'missing table ' + t)
+    const row = db.prepare("SELECT * FROM memories WHERE id='old-1'").get()
+    assert.equal(row.content, '旧条正文：蓝色茶壶在窗台。')
+    assert.equal(row.importance, 2)
+    assert.equal(row.keywords, JSON.stringify(['旧词', '蓝色茶壶']))
+    assert.equal(row.status, 'active')
+    assert.equal(row.project, '旧项目')
+    assert.equal(row.created_at, 1000)
+    assert.equal(row.updated_at, 2000)
+    assert.equal(row.last_verified_at, 1500)
+    assert.equal(row.provenance, null)
+    assert.equal(row.scope, null)
+    assert.equal(row.valid_until, null)
+    assert.equal(row.review_by, null)
+    const ev = db.prepare('SELECT * FROM memory_events ORDER BY seq').all()
+    assert.equal(ev.length, 1)
+    assert.equal(ev[0].op, 'upsert')
+    assert.equal(ev[0].id, 'old-1')
+    db.close()
+  }
+  const rows = m.loadMemories(legacy)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].provenance, 'unknown')
+  assert.equal(rows[0].evidence, undefined)
+  assert.deepEqual(m.loadMemories(legacy, { withEvidence: true })[0].evidence, [])
+  const hit = m.searchMemories('蓝色茶壶', {}, legacy)
+  assert.equal(hit.length, 1)
+  assert.equal(hit[0].id, 'old-1')
+  assert.equal(hit[0].provenance, 'unknown')
+  assert.equal(hit[0].freshness, 'current')
+  // 新库：完整 22 列 + 两张新表
+  const fresh = path.join(home, 'fresh-schema.db')
+  m.stats(fresh)
+  const db2 = new DatabaseSync(fresh, { readOnly: true })
+  const cols2 = db2.prepare('PRAGMA table_info(memories)').all().map((c) => c.name)
+  assert.equal(cols2.length, 22)
+  for (const c of ['provenance', 'scope', 'valid_until', 'review_by']) assert.ok(cols2.includes(c))
+  const tables2 = db2.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => r.name)
+  for (const t of ['memory_evidence', 'memory_relations']) assert.ok(tables2.includes(t))
+  const evCols = db2.prepare('PRAGMA table_info(memory_evidence)').all().map((c) => c.name)
+  for (const c of ['memory_id', 'kind', 'pointer', 'excerpt', 'excerpt_sha256', 'captured_at', 'source_session', 'dedupe_key']) assert.ok(evCols.includes(c))
+  const relCols = db2.prepare('PRAGMA table_info(memory_relations)').all().map((c) => c.name)
+  for (const c of ['from_id', 'to_id', 'rel', 'reason', 'created_at']) assert.ok(relCols.includes(c))
+  db2.close()
+})
+
+test('证据/来源：evidence 写入/读取、provenance 校验、≤240 摘录、去重、默认 unknown', () => {
+  const dbFile = path.join(home, 'evidence.db')
+  const base = Date.now()
+  const rec = m.rememberMemory({
+    level: 'fact', project: '证据项目', content: '证据写入测试：茶壶放在窗台。', keywords: ['证据测试', '茶壶'],
+    provenance: 'stated', evidence: [{ kind: 'user_quote', pointer: 'session:s1#seq=1', excerpt: '用户说：茶壶放在窗台' }],
+    scope: '仅测试范围', valid_until: base + 3600000, review_by: base + 1800000, dbFile,
+  })
+  assert.equal(rec.provenance, 'stated')
+  assert.equal(rec.evidenceAdded, 1)
+  const ev = m.getEvidence(rec.id, dbFile)
+  assert.equal(ev.length, 1)
+  assert.equal(ev[0].kind, 'user_quote')
+  assert.equal(ev[0].pointer, 'session:s1#seq=1')
+  assert.equal(ev[0].excerpt, '用户说：茶壶放在窗台')
+  assert.equal(ev[0].excerpt_sha256.length, 64)
+  assert.ok([...ev[0].excerpt].length <= 240)
+  const row = m.loadMemories(dbFile).find((r) => r.id === rec.id)
+  assert.equal(row.provenance, 'stated')
+  assert.equal(row.scope, '仅测试范围')
+  assert.equal(row.valid_until, base + 3600000)
+  assert.equal(row.review_by, base + 1800000)
+  assert.equal(row.evidence, undefined)
+  const withEv = m.loadMemories(dbFile, { withEvidence: true }).find((r) => r.id === rec.id)
+  assert.equal(withEv.evidence.length, 1)
+  assert.equal(withEv.evidence[0].pointer, 'session:s1#seq=1')
+  // 校验失败：无证据 / 错证据类型 / 超长摘录 / 非法 provenance
+  assert.throws(() => m.rememberMemory({ level: 'fact', project: '证据项目', content: '无证据却称用户说过', provenance: 'stated', dbFile }), /evidence|证据/)
+  assert.throws(() => m.rememberMemory({ level: 'fact', project: '证据项目', content: 'observed 却只给用户原话', provenance: 'observed', evidence: [{ kind: 'user_quote', pointer: 'session:s1#seq=2' }], dbFile }), /observed|file|tool_output/)
+  assert.throws(() => m.rememberMemory({ level: 'fact', project: '证据项目', content: 'derived 超长摘录', provenance: 'derived', evidence: [{ kind: 'file', pointer: 'file:a.txt#L1', excerpt: 'x'.repeat(241) }], dbFile }), /240/)
+  assert.throws(() => m.rememberMemory({ level: 'fact', project: '证据项目', content: '非法来源', provenance: 'guessed', dbFile }), /provenance/)
+  assert.throws(() => m.rememberMemory({ level: 'fact', project: '证据项目', content: '空指针', provenance: 'inferred', evidence: [{ kind: 'file', pointer: '  ' }], dbFile }), /pointer/)
+  // inferred 无需证据；未传 provenance 默认 unknown
+  const inf = m.rememberMemory({ level: 'fact', project: '证据项目', content: '推断条目无需证据', keywords: ['推断测试'], provenance: 'inferred', dbFile })
+  assert.equal(m.getEvidence(inf.id, dbFile).length, 0)
+  const unk = m.rememberMemory({ level: 'fact', project: '证据项目', content: '未标注来源默认 unknown', keywords: ['默认来源'], dbFile })
+  assert.equal(unk.provenance, 'unknown')
+  // 重复证据：同 memory + 同 kind/pointer/excerpt → no-op；dedupe 合并写 before 快照
+  const dup = m.rememberMemory({
+    level: 'fact', project: '证据项目', content: '证据写入测试：茶壶放在窗台。', keywords: ['证据测试', '额外'], provenance: 'stated',
+    evidence: [{ kind: 'user_quote', pointer: 'session:s1#seq=1', excerpt: '用户说：茶壶放在窗台' }], dbFile,
+  })
+  assert.equal(dup.deduped, true)
+  assert.equal(dup.evidenceAdded, 0)
+  assert.equal(m.getEvidence(rec.id, dbFile).length, 1)
+  const db = new DatabaseSync(dbFile, { readOnly: true })
+  const lastEv = db.prepare('SELECT payload FROM memory_events WHERE id=? ORDER BY seq DESC LIMIT 1').get(rec.id)
+  db.close()
+  const payload = JSON.parse(lastEv.payload)
+  assert.equal(payload.from, 'remember-dedupe')
+  assert.ok(JSON.stringify(payload.before.keywords).includes('证据测试'))
+  assert.equal(payload.before.importance, 1)
+  assert.deepEqual(payload.after.keywords, ['证据测试', '茶壶', '额外'])
+})
+
+test('时效/复核/scope：默认只现行；status:all 带 freshness/reviewDue 标签并排后；stats/dream 只读候选', async () => {
+  const dbFile = path.join(home, 'fresh.db')
+  const base = Date.now()
+  const P = '分层项目'
+  const mk = (content, extra = {}) => m.rememberMemory({ level: 'fact', project: P, content, keywords: ['晴空测试词', ...(extra.kw || [])], ...extra, dbFile })
+  const cur = mk('分层测试：晴空测试词 现行条', { provenance: 'inferred', scope: '测试范围A', valid_until: base + 3600000, review_by: base + 7200000 })
+  const rev = mk('分层测试：晴空测试词 复核到期条', { provenance: 'inferred', review_by: base - 1000 })
+  const exp = mk('分层测试：晴空测试词 过期条', { provenance: 'inferred', valid_until: base - 1000 })
+  const staleRow = mk('分层测试：晴空测试词 stale 条', { provenance: 'inferred' })
+  m.updateMemory(staleRow.id, { status: 'stale' }, dbFile)
+  const archRow = mk('分层测试：晴空测试词 归档条', { provenance: 'inferred' })
+  m.updateMemory(archRow.id, { status: 'archived' }, dbFile)
+  const oldSup = mk('分层测试：晴空测试词 旧结论条', { provenance: 'inferred' })
+  const newSup = mk('分层测试：晴空测试词 取代新条', { provenance: 'inferred', replaces: [oldSup.id] })
+  const oldRef = mk('分层测试：晴空测试词 被反驳旧条', { provenance: 'inferred' })
+  const newRef = mk('分层测试：晴空测试词 反驳新条', { provenance: 'inferred', refutes: [oldRef.id] })
+  const confA = mk('分层测试：晴空测试词 冲突A条', { provenance: 'inferred' })
+  const confC = mk('分层测试：晴空测试词 冲突C条', { provenance: 'inferred', conflicts_with: [confA.id] })
+  // 默认检索：只现行；review 到期仍在并标 reviewDue；过期/被取代/被反驳/stale/archived 不出现
+  const def = m.searchMemories('晴空测试词', { k: 30 }, dbFile)
+  const defIds = new Set(def.map((r) => r.id))
+  for (const id of [cur.id, rev.id, newSup.id, newRef.id, confA.id, confC.id]) assert.ok(defIds.has(id), 'current row missing: ' + id)
+  for (const id of [exp.id, staleRow.id, archRow.id, oldSup.id, oldRef.id]) assert.ok(!defIds.has(id), 'non-current leaked: ' + id)
+  const revRow = def.find((r) => r.id === rev.id)
+  assert.equal(revRow.reviewDue, true)
+  assert.equal(revRow.freshness, 'review_due')
+  const curRow = def.find((r) => r.id === cur.id)
+  assert.equal(curRow.reviewDue, false)
+  assert.equal(curRow.freshness, 'current')
+  assert.equal(curRow.scope, '测试范围A')
+  assert.equal(curRow.provenance, 'inferred')
+  assert.ok(def.suppressed && def.suppressed.expired >= 1 && def.suppressed.superseded >= 1 && def.suppressed.refuted >= 1, JSON.stringify(def.suppressed))
+  const confRow = def.find((r) => r.id === confA.id)
+  assert.ok(Array.isArray(confRow.conflictsWith) && confRow.conflictsWith.includes(confC.id))
+  assert.ok(def.find((r) => r.id === confC.id).conflictsWith.includes(confA.id))
+  // scope 是元数据，不破坏 project 过滤语义
+  assert.ok(m.searchMemories('晴空测试词', { project: P, k: 30 }, dbFile).every((r) => String(r.project).split(',').map((s) => s.trim()).includes(P)))
+  // status:'all'：非现行也在，带 freshness，且统一排在现行之后
+  const all = m.searchMemories('晴空测试词', { status: 'all', k: 30 }, dbFile)
+  const byId = new Map(all.map((r) => [r.id, r]))
+  assert.equal(byId.get(exp.id).freshness, 'expired')
+  assert.equal(byId.get(oldSup.id).freshness, 'superseded')
+  assert.equal(byId.get(oldRef.id).freshness, 'refuted')
+  assert.equal(byId.get(staleRow.id).freshness, 'stale')
+  assert.equal(byId.get(archRow.id).freshness, 'archived')
+  const currentFlags = all.map((r) => ['current', 'review_due'].includes(r.freshness))
+  const firstNonCurrent = currentFlags.indexOf(false)
+  assert.ok(firstNonCurrent > 0)
+  assert.ok(currentFlags.slice(firstNonCurrent).every((x) => x === false), 'non-current must be after current group')
+  // hybrid（无 embed 时退化为新词面）默认同样不返过期
+  const hyb = await m.searchMemoriesHybrid('晴空测试词', { k: 30 }, dbFile)
+  assert.ok(!hyb.some((r) => r.id === exp.id || r.id === oldSup.id || r.id === oldRef.id))
+  // stats 只读计数
+  const st = m.stats(dbFile)
+  assert.ok(st.expired >= 1)
+  assert.ok(st.reviewDue >= 1)
+  assert.ok(st.evidence >= 0 && st.relations >= 3)
+  // memory-dream 只读候选：不改文件
+  const h0 = shaFile(dbFile)
+  const dream = (await import('../lib/memory-dream.mjs')).scanDream({ dbFile })
+  assert.ok(dream.stats.expired >= 1)
+  assert.ok(dream.stats.reviewDue >= 1)
+  assert.ok(dream.reviewQueue.expired.some((x) => x.id === exp.id))
+  assert.ok(dream.reviewQueue.reviewDue.some((x) => x.id === rev.id))
+  assert.equal(shaFile(dbFile), h0)
+  // memoryProject 也只取现行
+  const proj = m.memoryProject(P, { k: 50 }, dbFile)
+  assert.ok(!proj.items.some((x) => [exp.id, staleRow.id, archRow.id, oldSup.id, oldRef.id].includes(x.id)))
+})
+
+test('关系/事务：replaces/refutes/conflicts_with 校验失败整体回滚；成功写关系；不静默覆盖', () => {
+  const dbFile = path.join(home, 'rel.db')
+  const P = '关系项目'
+  const old = m.rememberMemory({ level: 'fact', project: P, content: '关系测试旧结论', keywords: ['关系测试', '旧条'], dbFile })
+  const n0 = m.stats(dbFile).total
+  const e0 = m.stats(dbFile).events
+  // 不存在目标 / 自指 / 混合冲突 → 抛错且无任何写入
+  assert.throws(() => m.rememberMemory({ level: 'fact', project: P, content: '关系测试 坏目标', keywords: ['关系测试'], replaces: ['no-such-id'], dbFile }), /not found/)
+  assert.throws(() => m.rememberMemory({ level: 'fact', project: P, content: '关系测试旧结论', keywords: ['关系测试'], replaces: [old.id], dbFile }), /自己/)
+  assert.throws(() => m.rememberMemory({ level: 'fact', project: P, content: '关系测试 混合互斥', keywords: ['关系测试'], replaces: [old.id], conflicts_with: [old.id], dbFile }), /conflict/)
+  assert.equal(m.stats(dbFile).total, n0)
+  assert.equal(m.stats(dbFile).events, e0)
+  assert.equal(m.loadMemories(dbFile).find((r) => r.id === old.id).status, 'active')
+  // 合法 replaces：事务内归档旧条 + 关系 + before 事件；旧条不再现行
+  const next = m.rememberMemory({ level: 'fact', project: P, content: '关系测试新结论', keywords: ['关系测试', '新条'], replaces: [old.id], reason: '更新结论', dbFile })
+  assert.deepEqual(next.archived, [old.id])
+  const oldRow = m.loadMemories(dbFile).find((r) => r.id === old.id)
+  assert.equal(oldRow.status, 'archived')
+  assert.equal(oldRow.replaced_by, next.id)
+  assert.ok(m.getRelations(next.id, dbFile).some((x) => x.rel === 'replaces' && x.from_id === next.id && x.to_id === old.id))
+  assert.ok(m.getRelations(old.id, dbFile).some((x) => x.rel === 'replaces'))
+  const def = m.searchMemories('关系测试新结论', { k: 5 }, dbFile)
+  assert.ok(def.some((r) => r.id === next.id))
+  assert.ok(!def.some((r) => r.id === old.id))
+  const all = m.searchMemories('关系测试新结论', { status: 'all', k: 10 }, dbFile)
+  assert.equal(all.find((r) => r.id === old.id).freshness, 'superseded')
+  // refutes：旧条保持 active 但 refuted_by 指向新条，不算现行；重复反驳抛错回滚
+  const old3 = m.rememberMemory({ level: 'fact', project: P, content: '关系测试旧反驳目标', keywords: ['关系测试'], dbFile })
+  const new3 = m.rememberMemory({ level: 'fact', project: P, content: '关系测试反驳新说法', keywords: ['关系测试'], refutes: [old3.id], dbFile })
+  const old3Row = m.loadMemories(dbFile).find((r) => r.id === old3.id)
+  assert.equal(old3Row.status, 'active')
+  assert.equal(old3Row.refuted_by, new3.id)
+  assert.ok(m.getRelations(old3.id, dbFile).some((x) => x.rel === 'refutes' && x.from_id === new3.id))
+  const totalBefore = m.stats(dbFile).total
+  assert.throws(() => m.rememberMemory({ level: 'fact', project: P, content: '关系测试 再反驳', keywords: ['关系测试'], refutes: [old3.id], dbFile }), /already superseded|refuted/)
+  assert.equal(m.stats(dbFile).total, totalBefore)
+  const all2 = m.searchMemories('关系测试旧反驳目标', { status: 'all', k: 10 }, dbFile)
+  assert.equal(all2.find((r) => r.id === old3.id).freshness, 'refuted')
+  // conflicts_with：双活并存、检索带冲突标记，不自动存档/不 latest-wins
+  const ca = m.rememberMemory({ level: 'fact', project: P, content: '关系测试冲突甲条', keywords: ['冲突标记词甲'], dbFile })
+  const cc = m.rememberMemory({ level: 'fact', project: P, content: '关系测试冲突乙条', keywords: ['冲突标记词甲'], conflicts_with: [ca.id], dbFile })
+  assert.throws(() => m.rememberMemory({ level: 'fact', project: P, content: '关系测试冲突乙条', keywords: ['冲突标记词甲'], conflicts_with: [cc.id], dbFile }), /自己/)
+  const cres = m.searchMemories('冲突标记词甲', { k: 10 }, dbFile)
+  const caRes = cres.find((r) => r.id === ca.id)
+  const ccRes = cres.find((r) => r.id === cc.id)
+  assert.ok(caRes && ccRes)
+  assert.ok(caRes.conflictsWith.includes(cc.id))
+  assert.ok(ccRes.conflictsWith.includes(ca.id))
+  assert.equal(m.loadMemories(dbFile).find((r) => r.id === ca.id).status, 'active')
+})
+
+test('updateMemory/dedupe：before 快照、optimistic lock stale_write 不写、失败不改 updated_at', () => {
+  const dbFile = path.join(home, 'optimistic.db')
+  const u = m.rememberMemory({ level: 'fact', project: '锁项目', content: '乐观锁待改内容', keywords: ['锁旧词', '旧标签'], importance: 1, dbFile })
+  const r1 = m.updateMemory(u.id, { content: '乐观锁改写后内容', keywords: ['锁新词', '旧标签'], importance: 2 }, dbFile)
+  assert.equal(r1.ok, true)
+  const db = new DatabaseSync(dbFile, { readOnly: true })
+  const ev1 = JSON.parse(db.prepare("SELECT payload FROM memory_events WHERE id=? ORDER BY seq DESC LIMIT 1").get(u.id).payload)
+  db.close()
+  assert.equal(ev1.before.content, '乐观锁待改内容')
+  assert.equal(ev1.before.importance, 1)
+  assert.deepEqual(ev1.before.keywords, ['锁旧词', '旧标签'])
+  assert.equal(ev1.after.content, '乐观锁改写后内容')
+  const cur = m.loadMemories(dbFile).find((r) => r.id === u.id)
+  assert.equal(cur.content, '乐观锁改写后内容')
+  assert.equal(cur.importance, 2)
+  const beforeFailed = m.stats(dbFile).events
+  const hBefore = shaFile(dbFile)
+  const stale = m.updateMemory(u.id, { content: '不应写入的内容', expected_updated_at: Number(cur.updated_at) - 1 }, dbFile)
+  assert.equal(stale.ok, false)
+  assert.equal(stale.reason, 'stale_write')
+  const afterFail = m.loadMemories(dbFile).find((r) => r.id === u.id)
+  assert.equal(afterFail.content, '乐观锁改写后内容')
+  assert.equal(afterFail.updated_at, cur.updated_at)
+  assert.equal(m.stats(dbFile).events, beforeFailed)
+  assert.equal(shaFile(dbFile), hBefore)
+  // 正确 expected_updated_at 可写
+  const ok2 = m.updateMemory(u.id, { content: '乐观锁第二次改写', expected_updated_at: cur.updated_at }, dbFile)
+  assert.equal(ok2.ok, true)
+  assert.equal(m.loadMemories(dbFile).find((r) => r.id === u.id).content, '乐观锁第二次改写')
+  // dedupe before + 保留旧内容不被静默改：同内容再写只合并 keywords/importance
+  const d = m.rememberMemory({ level: 'fact', project: '锁项目', content: '查重合并待测内容', keywords: ['甲', '乙'], importance: 1, dbFile })
+  const d2 = m.rememberMemory({ level: 'fact', project: '锁项目', content: '查重合并待测内容', keywords: ['乙', '丙'], importance: 3, dbFile })
+  assert.equal(d2.deduped, true)
+  const drow = m.loadMemories(dbFile).find((r) => r.id === d.id)
+  assert.deepEqual(drow.keywords, ['甲', '乙', '丙'])
+  assert.equal(drow.importance, 3)
+  const db2 = new DatabaseSync(dbFile, { readOnly: true })
+  const ev2 = JSON.parse(db2.prepare("SELECT payload FROM memory_events WHERE id=? ORDER BY seq DESC LIMIT 1").get(d.id).payload)
+  db2.close()
+  assert.equal(ev2.from, 'remember-dedupe')
+  assert.deepEqual(ev2.before.keywords, ['甲', '乙'])
+  assert.equal(ev2.before.importance, 1)
+  assert.deepEqual(ev2.mergedKeywords, ['甲', '乙', '丙'])
+})
+
+test('工具层：remember 接受 provenance/evidence/scope；read 披露分层与证据；search 带标签；旧调用默认 unknown', async () => {
+  const plugin = await import('../lib/index.js')
+  const tools = new Map()
+  plugin.apply({ tools: { register(t) { if (tools.has(t.name)) throw new Error('dup ' + t.name); tools.set(t.name, t) } } })
+  const exp = Date.now() + 3600000
+  const rec = await tools.get('memory_remember').execute({
+    level: 'fact', project: '工具证据测试', content: '工具证据测试：记忆带来源和范围。', keywords: ['工具证据测试词', '证据范围'],
+    provenance: 'stated', evidence: [{ kind: 'user_quote', pointer: 'session:tool#seq=1', excerpt: '用户说：工具证据测试' }],
+    scope: '仅工具测试', valid_until: exp,
+  })
+  assert.equal(rec.ok, true)
+  assert.equal(rec.provenance, 'stated')
+  assert.equal(rec.evidenceAdded, 1)
+  const rd = await tools.get('memory_read').execute({ id: rec.id })
+  assert.equal(rd.found, true)
+  assert.equal(rd.provenance, 'stated')
+  assert.equal(rd.scope, '仅工具测试')
+  assert.equal(rd.validUntil, exp)
+  assert.equal(rd.freshness, 'current')
+  assert.equal(rd.reviewDue, false)
+  assert.equal(rd.evidenceCount, 1)
+  assert.equal(rd.evidence[0].pointer, 'session:tool#seq=1')
+  assert.equal(rd.evidence[0].excerpt, '用户说：工具证据测试')
+  const srch = await tools.get('memory_search').execute({ query: '工具证据测试词', project: '工具证据测试', k: 5 })
+  assert.ok(srch.count >= 1)
+  const hit = srch.results.find((x) => x.id === rec.id)
+  assert.ok(hit)
+  assert.equal(hit.provenance, 'stated')
+  assert.equal(hit.scope, '仅工具测试')
+  assert.equal(hit.freshness, 'current')
+  assert.equal(hit.evidenceCount, 1)
+  await assert.rejects(() => tools.get('memory_remember').execute({ level: 'fact', project: '工具证据测试', content: '无证据却称用户说过', provenance: 'stated' }), /evidence|证据/)
+  const oldRec = await tools.get('memory_remember').execute({ level: 'fact', project: '工具旧调用', content: '工具旧式调用无 provenance 参数。', keywords: ['工具旧调用词'] })
+  const rd2 = await tools.get('memory_read').execute({ id: oldRec.id })
+  assert.equal(rd2.provenance, 'unknown')
+  assert.equal(rd2.evidenceCount, 0)
+  assert.deepEqual(rd2.evidence, [])
+  const upd = await tools.get('memory_update').execute({ id: rec.id, content: '工具证据测试：改写后。', expected_updated_at: Date.now() - 100000 })
+  assert.equal(upd.ok, false)
+  assert.equal(upd.reason, 'stale_write')
 })
 
 test.after(() => { try { fs.rmSync(home, { recursive: true, force: true }) } catch { /* ignore */ } })
