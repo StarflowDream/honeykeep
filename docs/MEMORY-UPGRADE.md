@@ -3,6 +3,8 @@
 > 性质：**只读审计 + 设计 + 固定真实评测基线**。本轮没有修改活库、活插件、profile 或 `default-workspace/self/`，没有重启；只在 clean 仓新增本文件和 `scripts/memory-eval.mjs`（外加 README 一行入口）。所有 schema/API 改动都只是设计，尚未实现。
 >
 > 依据：`default-workspace/self/IMPROVE-20261216.md` §3（2026-12-16 主人确认路线）。所有涉及真实记忆的查询文本、id、正文只留在 `default-workspace/tmp/honeykeep-mem-audit/`，不入公开仓；本文只给计数、聚合数字、匿名别名（如 `kw-01`）和合成示例。
+>
+> **2026-12-17 11:22 追加**：P0 ①「检索底线修复」已实施并复跑（改 `lib/memory.mjs` + `test/honeykeep.test.mjs`，不改 schema/工具接口）。三模式门禁复跑全部 PASS，但 **keyword 恰好压线**（hit@5 0.80、错引 0.20），详见 §8。§0–§6 保留为修复前审计/基线记录；P0 期间活库/测试守卫与未验证边界见 §8。
 
 ## 0. 结论先行
 
@@ -346,3 +348,64 @@ node scripts/memory-eval.mjs --live-db ... --vec-file ... --embed-dir ... --case
 - 先别把 `memory_feedback`/usage 做成绩效面板、不要统计 `shown`/条数/向量数当 KPI；没有外部结果的自我"有用"标签不计入质量。
 - 先别改 `self/memory.mjs` 兼容壳的默认 env 行为或依赖运行中改 env；任何 lib 改动按重启后生效验证，测试/评测只用临时副本，绝不拿 live 库试验。
 - 先别做 schema 迁移/上线；等 P0 红绿测试和备份回滚演练（含 hash/integrity）全部就绪再做。
+
+## 8. P0 ① 实测：检索底线修复（2026-12-17 11:21）
+
+> 本节是修复后追加；§0–§6 的"失败基线"保留作前后对照。范围仅限 §7 的 P0 第①项：**不改 schema、不改表/接口/工具参数、不改 `memory-hit`/`memory-dream`/插件**；只改 `lib/memory.mjs` 的检索函数与 `test/honeykeep.test.mjs`。所有阈值都在 31 题固定快照上校准，存在过拟合风险（见末尾）。
+
+### 8.1 改了什么（`lib/memory.mjs`）
+
+1. **`searchMemories`（keyword）**：原「query 里出现任一 ≥2 字关键词就加分」只保留强证据，并补一层 IDF 词面检索。
+   - 新词面单元：ASCII token（含按 `._-` 拆出的子 token，过滤英文停用词与纯数字）+ 中文连续串的 bigram；过滤中文停用字/停用 bigram（含怎么/什么/时候/一次/空间 等）。
+   - 文档侧词面 = `keywords + title`（不读全文：省内存，避免正文长尾把泛词抬起来）；`df` 只在 active 行上统计；`df > max(2, 10%×active)` 的泛词不参与。
+   - query 覆盖率 = 命中单元的 idf 权重和 / 可用 query 单元 idf 和；要求 `命中≥2 个单元` 且 `覆盖率≥0.33` 才算词面通过。
+   - 原规则只在「强精确证据」时保留：正文/整词短语命中 `termHits≥1`，或 ≥2 个关键词包含命中，或单个 ≥4 字关键词包含命中；排序 = `(词面覆盖率) + 0.15 × (原精确分 / 本次最大精确分)`。原 `level/project/status/days/k` 过滤与返回结构不变。
+   - 词面索引按 db 文件 `(size, mtimeNs, 行数, 最大 updated_at)` 在进程内缓存（LRU 4）；写库后自动重建；首次 keyword 查询冷启动因此变慢（约 130→297ms）。
+2. **`searchMemoriesSemantic`（semantic）**：加最低分 + 小幅词面重排 + scope 阈值。
+   - 默认最低余弦：**非 scoped `0.55`，带 `project` 过滤 `0.66`**（`opts.minScore` 可覆盖，`0`=不设门槛）。依据是修复前探针：5 条无答案题最高余弦 0.479–0.548；跨项目无答案 `sp-04` 0.644；可答目标最低 0.599；旧判据 fixture 目标 0.556。
+   - 重排：先取较宽余弦候选池（`max(20k, 200)`），按 `semanticScore >= 最低分` 过滤后，再按 `semanticScore + 0.10 × 词面覆盖率` 排序取 top-k（`semanticScore` 仍返回原余弦值）。词面覆盖率复用同一 IDF bigram 索引；只为把「换成说法但词面仍一致」的目标抬到前面，不替代余弦。
+3. **`searchMemoriesHybrid`（hybrid）**：RRF 保留（k=60），权重改为 **keyword 1.0 / semantic 1.2**；语义通道默认最低分 **0.66**（`opts.minSemantic` 或 `opts.minScore` 可覆盖；内部传 `minScore:0` 给 semantic 再按 `minSemantic` 过滤，保持旧覆盖语义）。语义通道用重排后的顺序。
+4. 未改：任何 SQL/DDL/`refresh` 逻辑；`lib/index.js` 工具参数/渲染（空结果仍优雅返回 `count:0, results:[]`）；`memory-hit`（仍只看 keywords，未纳入本轮基线）；向量缓存格式。
+
+### 8.2 修复前后对比（同一 31 题固定集，真实快照临时副本）
+
+修复后运行：`2026-12-17T03:21:23Z`–`03:21:41Z`（11:21 +08），`--report-only --verbose`，报告在 `default-workspace/tmp/honeykeep-mem-audit/baseline-report-after-p0.json`。修复前数字见 §4.4（`baseline-report-final.json`）。
+
+| 指标 | keyword 前 → 后 | hybrid 前 → 后 | semantic 前 → 后 |
+|---|---|---|---|
+| hit@1 | 0.64 (16/25) → **0.72 (18/25)** | 0.68 (17/25) → **0.88 (22/25)** | 0.76 (19/25) → **0.88 (22/25)** |
+| hit@5 | 0.68 (17/25) → **0.80 (20/25)** | 0.88 (22/25) → **0.88 (22/25)** | 0.92 (23/25) → **1.00 (25/25)** |
+| MRR | 0.66 → **0.753** | 0.756 → **0.88** | 0.827 → **0.916** |
+| 错引 top1 | 8/25 (0.32) → **5/25 (0.20)** | 8/25 (0.32) → **1/25 (0.04)** | 6/25 (0.24) → **3/25 (0.12)** |
+| forbidden 旧条 | 0/9 → 0/9 | 0/9 → 0/9 | 0/9 → 0/9 |
+| scopeLeaks | 0 → 0 | 0 → 0 | 0 → 0 |
+| 无答案误报 | 4/6 (0.667) → **0/6** | 5/6 (0.833) → **0/6** | 6/6 (1.000) → **0/6** |
+| 延迟 first / p50 / p95 (ms) | 130.4/113.9/131.0 → 297.3/114.4/135.4 | 672.5/297.6/327.1 → 532.3/283.1/335.8 | 157.9/167.8/186.2 → 165.5/157.2/171.1 |
+| 门禁 | FAIL → **PASS**（hit@5 与错引都恰好压线） | FAIL → **PASS** | FAIL → **PASS** |
+
+修复后各类型（hit@1 / hit@5 / 错引数 / 无答案误报）：
+
+| 类型 | n | keyword | hybrid | semantic |
+|---|---|---|---|---|
+| keyword-hit | 6 | 6 / 6 / 0 / 0 | 6 / 6 / 0 / 0 | 6 / 6 / 0 / 0 |
+| paraphrase-hit | 7 | 1 / 2 / 4 / 0 | 4 / 4 / 1 / 0 | 5 / 7 / 2 / 0 |
+| negative-stale | 4 | 4 / 4 / 0 / 0 | 4 / 4 / 0 / 0 | 4 / 4 / 0 / 0 |
+| conflict-latest | 5 | 4 / 5 / 1 / 0 | 5 / 5 / 0 / 0 | 4 / 5 / 1 / 0 |
+| scope-project | 4 | 3 / 3 / 0 / 0 | 3 / 3 / 0 / 0 | 3 / 3 / 0 / 0 |
+| no-answer | 5 | 0 误报 | 0 误报 | 0 误报 |
+
+对应到路由要点：
+- **无答案/不许硬凑**：三模式从 4/6、5/6、6/6 全部降到 **0/6**（含 `sp-04` 范围反例）。keyword 靠「单短泛关键词不再算强证据 + 覆盖率门槛」；semantic 靠最低分；hybrid 两者叠加。
+- **换说法**：paraphrase 7 题 hit@5：keyword 0/7→2/7，hybrid 4/7 不变但 top1 1/7→4/7，semantic 5/7→7/7；语义重排把 hit@1 从 0.72 拉到 0.88、错引从 0.24 降到 0.12。
+- **错引 top1**：三模式都 ≤0.20；hybrid 只剩 1 例（`ph-05`），semantic 剩 3 例（`ph-04`,`ph-05`,`cl-05`），keyword 剩 5 例（`ph-03`,`ph-05`,`ph-06`,`ph-07`,`cl-01`）。
+- **旧条/范围**：仍 0/9 与 0 泄漏；但语义 `status` 仍只按 active 过滤，审计阶段的证据/时效/冲突 schema 设计尚未实施，不能因此宣称 §3 已满足。
+
+### 8.3 残留与诚实边界
+
+- **keyword 门禁只是压线通过**：hit@5 恰好 20/25=0.80、错引恰好 5/25=0.20；5 个漏召（`ph-01`,`ph-03`,`ph-04`,`ph-05`,`ph-06`）与 5 个错引（`ph-03`,`ph-05`,`ph-06`,`ph-07`,`cl-01`）没有余量。`memory_search` 默认模式仍是 keyword，所以下一刀应优先补 keyword 的换说法/排序（例如更好的中文分词/同义扩展、二阶段语义重排，需另开评测 holdout 防过拟合），不能把本轮 PASS 当成"keyword 已稳"。
+- **semantic 阈值边界很薄**：非 scoped 0.55 对 `na-04` 的 0.548 只差 0.002；scoped 0.66 对 `sp-04` 的 0.644 只差 0.016。它们只在当前 31 题/当前快照上校准，新无答案查询很容易越线；需要独立 negative 集/更稳的相对校准再进 live。
+- **参数都用同一 31 题校准**，没有 holdout；`0.33/0.10/0.15/0.55/0.66/0.10/1.2` 属于本快照的工作点，不是通用最优。改库内容或模型后必须重跑重标。
+- **旧 workspace 判据 fixture 在临时副本探针通过**（未运行 `default-workspace/checks/*` 本体以免触碰活库）：`潮汐镇 阿眠 蓝邮票 无名信` keyword top1 命中；`从外地用手机指挥家里的电脑` semantic 返回（target 余弦 0.556，top1 内容条件满足）；semantic `level=project` 有返回且全为 project；hybrid 与 remember 后语义可召回。探针在 `work` 临时副本上、env 全程钉死；未做的检查不能算已验证。
+- **未覆盖/未验证**：`memory-hit` 关键词注入路径仍不在 runner 里；active-active 冲突/过期/反驳仍没有 case（因为 schema 还没做）；`memory_search` 工具层的 content_max 截断与 mode 路由没单独回归；新阈值对大量历史归档/跨项目查询的影响未做盲测；旧 workspace 判据是否还有别的硬编码低分查询未逐条核。
+- **性能**：keyword 首次查询冷启动 297ms（旧 130ms）因建词面索引；之后 p50 约 114ms（旧约 114ms，基本持平）。索引缓存只在单进程内、按 db 文件变化重建；语义每次调用多一次候选重排开销（p50 157ms，与旧 168ms 同量级）。延迟未做大规模数据集压测。
+- **隔离/守卫**：本轮只改 clean 仓代码与 tmp 运行材料，未改活库/插件/profile、未重启；P0 前后手动/runner 校验 `memory.db` sha256 均为 `6f08d341440fa90e…`（逻辑快照；10:54 误写已还原详见 §1/§6）、`vectors.json` 为 `7896160707e4f96c…`，`liveUnchanged=true`。`node --test test/honeykeep.test.mjs` → **12/12**，`node --test` → **13/13**（含 `live-copy-drill` 无参空跑）；跑前/跑后活库/向量哈希未变。修复后 P0 报告：`baseline-report-after-p0.json`。

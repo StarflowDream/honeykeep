@@ -107,4 +107,32 @@ test('DSH 插件层：注册 memory_* 六个工具，memory_project 可调', asy
   assert.ok(s.count >= 1)
 })
 
+test('新词面评分：单个短泛关键词包含不再硬凑无答案题', () => {
+  m.rememberMemory({ level: 'fact', project: '无答案验证', content: '这条只用于验证泛词门槛，正文没有主题实体。', keywords: ['火星', '泛词'], importance: 1 })
+  const r = m.searchMemories('2027年火星基地的氧气循环配额是多少？', { k: 5 })
+  assert.equal(r.length, 0)
+})
+
+test('新词面评分：换说法可由中文 bigram 覆盖召回（不带任何完整关键词）', () => {
+  const rec = m.rememberMemory({
+    level: 'lesson', project: '检索测试',
+    content: '截图太长粘不进输入框时，文件放工作区让助手从磁盘读取。',
+    keywords: ['长截图拒收', '文件放工作区', '磁盘直读', '粘贴失败'], importance: 2,
+  })
+  const r = m.searchMemories('截图太长粘不进去，文件放哪儿才能从磁盘读取？', { project: '检索测试', k: 5 })
+  assert.ok(r.length >= 1)
+  assert.equal(r[0].id, rec.id)
+})
+
+test('memory_search 空结果优雅返回 count:0 / results:[]（keyword 与 hybrid）', async () => {
+  const plugin = await import('../lib/index.js')
+  const tools = new Map()
+  plugin.apply({ tools: { register(t) { if (tools.has(t.name)) throw new Error('dup ' + t.name); tools.set(t.name, t) } } })
+  for (const mode of ['keyword', 'hybrid']) {
+    const r = await tools.get('memory_search').execute({ query: '紫釉陶马737的报关单号是多少？', k: 5, mode })
+    assert.equal(r.count, 0)
+    assert.deepEqual(r.results, [])
+  }
+})
+
 test.after(() => { try { fs.rmSync(home, { recursive: true, force: true }) } catch { /* ignore */ } })
