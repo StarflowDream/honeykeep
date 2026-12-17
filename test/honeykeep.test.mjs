@@ -8,6 +8,17 @@ import path from 'node:path'
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'honeykeep-test-'))
 process.env.HONEYKEEP_HOME = home
 process.env.DSH_HOME = path.join(home, 'dsh-home')
+// 2026-12-17 隔离修复（card-114 同类坑）：宿主可能已导出 HONEYKEEP_DB / HONEYKEEP_VEC_DIR /
+// HONEYKEEP_EMBED_DIR 指向活库；只设 HONEYKEEP_HOME 不够（clean 模块优先级是
+// HONEYKEEP_DB > MEMORY_DB > HONEYKEEP_HOME）。必须在 import 之前把所有别名钉到临时目录。
+const DB_FILE = path.join(home, 'memory.db')
+const VEC_DIR = path.join(home, 'memory-vec')
+const EMBED_DIR = path.join(home, 'embed-runtime')
+Object.assign(process.env, {
+  HONEYKEEP_DB: DB_FILE, MEMORY_DB: DB_FILE, DSH_MEMORY_HIT_DB: DB_FILE,
+  HONEYKEEP_VEC_DIR: VEC_DIR, MEMORY_VEC_DIR: VEC_DIR,
+  HONEYKEEP_EMBED_DIR: EMBED_DIR, MEOW_EMBED_DIR: EMBED_DIR,
+})
 
 const m = await import('../lib/memory.mjs')
 const mh = await import('../lib/memory-hit.mjs')

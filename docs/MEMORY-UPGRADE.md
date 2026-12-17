@@ -1,0 +1,348 @@
+# Honeykeep 记忆升级审计与最小增量设计（2026-12-17）
+
+> 性质：**只读审计 + 设计 + 固定真实评测基线**。本轮没有修改活库、活插件、profile 或 `default-workspace/self/`，没有重启；只在 clean 仓新增本文件和 `scripts/memory-eval.mjs`（外加 README 一行入口）。所有 schema/API 改动都只是设计，尚未实现。
+>
+> 依据：`default-workspace/self/IMPROVE-20261216.md` §3（2026-12-16 主人确认路线）。所有涉及真实记忆的查询文本、id、正文只留在 `default-workspace/tmp/honeykeep-mem-audit/`，不入公开仓；本文只给计数、聚合数字、匿名别名（如 `kw-01`）和合成示例。
+
+## 0. 结论先行
+
+1. **路线 §3 的 4 条，当前实现 0 条完全满足**：证据分层与来源/推断分层缺失（只有粗粒度 `source_session`）；时效/复核/适用范围/冲突关系只有旧字段的部分地基，且写入口仍可静默覆盖；固定真实评测集不存在（旧 `retrieval-eval` 测的是旧 `self/search/hybrid-q.mjs`）；真实使用反馈与行为结果度量都没有。
+2. **固定真实基线已建立并在当前快照上真跑**：31 条固定 case（可答 25、应空 6、带禁用旧条 9），跨 keyword / hybrid / semantic 三模式。首轮三种模式都**没有通过**预设门禁：可答命中 `hit@5` 分别 0.68 / 0.88 / 0.92，但错引 top1 0.32 / 0.32 / 0.24，且"没有答案"误报 4/6 / 5/6 / 6/6。`forbidden` 旧条命中三模式均 0/9，`scopeLeaks` 均 0。
+3. **最小增量只需 3 张新表 + 4 个可空列**（均 additive，不改现有 18 列语义、不重写旧数据）：`memory_evidence`、`memory_relations`、`memory_usage` + `memories.provenance / scope / valid_until / review_by`。现有 8511 条无证据记录的 `provenance` 保持 NULL，对外映射 `unknown`，**不补造证据**。
+4. 先做的顺序：①修检索质量底线（无答案阈值、泛关键词误配，不改 schema 就能先打一版）→ ②`memory_evidence`+`provenance` 与读写披露 → ③时效/复核/冲突与写入口防静默覆盖 → ④`memory_usage` 有界反馈 → ⑤扩评测 + 行为级验收。明确先别做：用新向量库/换模型、全文证据入库、自动归档/自动裁决冲突、以 `stats` 计数或自报"有用"当成绩。
+
+## 1. 快照与审计方法（证据）
+
+- 快照时间 2026-12-17 10:37（+08）；通过 `new DatabaseSync(live, { readOnly: true })` + SQLite 在线 `backup()` 备份到临时目录后统计（`work/memory.db`，sha256 `6f08d341…`）。最终基线运行时间为 `2026-12-17T02:56:41Z`–`02:57:00Z`（见 `tmp/honeykeep-mem-audit/baseline-report-final.json` 的 `run/guard`）。
+- 活库：`~/.dsh/honeykeep/memory.db`，大小 13,848,576 B；10:37 快照时活库文件 sha256 为 `f31f132e9ceb332f8a74064c2d0271d7e1e55b07844ea586520d57e862604032`，10:54 因下面的事故被改、10:56 已从 10:37 只读备份还原为**相同逻辑内容**（8511/25554、三状态计数一致、`integrity_check=ok`）；还原后的活库文件是 SQLite backup 产物，文件 sha256 为 `6f08d341440fa90eccfe3b2606981230ac9e44dce9aae449111e15ec301f2f49`。向量缓存 `memory-vec/vectors.json` 16,492,784 B，sha256 `7896160707e4f96c59f2c1de0f49bda0cc69b90edbc9c439872a1f11d5e17823`，全程未变。`PRAGMA integrity_check = ok`；备份 3381 页。
+- 快照计数（只读 SQL）：
+  - `memories` = **8511**：active 5884 / archived 2451 / stale 176；层级 fact 2273 / lesson 3251 / project 1983 / rules 221 / soul 4 / topic 553 / user 226。
+  - `memory_events` = **25554**：upsert 25484 / update 36 / archive 34；payload 只出现 `level/from/keywords/status/replaced_by/content/importance` 等写操作字段，**没有任何读取、选中、引用、结果类事件**。
+  - 表只有 `memories`、`memory_events`（+ `sqlite_sequence`）；**没有 provenance / evidence / usage / relation 表**。
+  - 字段填充：`last_verified_at` 8483、`source_session` 8501（370 个不同值，非消息级指针）、`corrected=1` 758、`replaced_by` 33（**全部 archived，active 中 0，悬空目标 0**）、`refuted_by` **0**、`edit_history` 98、`updated_at <> created_at` 7572。
+  - 向量缓存 `vectors.json`：`tag=bge-small-zh-v1.5-512-v1`，entries 5884，与 active 数一致。`keywords` 平均 9.4 个/条，JSON 非法 0 条。
+- 隔离原则：评测父进程不 import `lib/memory.mjs`，只从 `--live-db` 只读备份 + 复制向量到临时目录；worker 子进程在 import 前把全部 `HONEYKEEP_*`/`MEMORY_*`/`MEOW_EMBED_DIR`/`DSH_MEMORY_HIT_DB` 显式钉到临时路径并断言；跑前/跑后对活库与向量做 sha256/size/mtimeNs 守卫（本轮全部相等，见 §3.5）。这与 `checks/memory-tools.check.mjs:12-16,79-80` 的临时副本 + 生产哈希守卫同一思路，且补上了 `HONEYKEEP_EMBED_DIR`。
+- **审计期间的隔离事故（必须一起读）**：10:54 审计者运行原有的 `node --test test/honeykeep.test.mjs` 时，单测只设了 `HONEYKEEP_HOME`，没有钉 `HONEYKEEP_DB`（宿主 env 里指向活库，`lib/memory.mjs:26` 的优先级 `HONEYKEEP_DB > MEMORY_DB > HONEYKEEP_HOME`），导致测试向活库写入 9 条测试夹具记忆、22 条事件（8511→8520、25554→25576，active 5884→5891、archived 2451→2453，文件 sha256 `f31f…→25b3…`）。核对 `seq > 25554` 的 22 条事件全部属于这 9 个测试 id、无其他写入后，10:56 用 10:37 的只读备份还原了活库（还原后三状态计数与 integrity 均与快照一致；因 SQLite backup 文件字节布局不同，还原后文件 hash 是 `6f08…` 不是 `f31f…`）。`test/honeykeep.test.mjs` 已补上全部别名在 import 前钉到临时目录（本轮 commit），重跑 `node --test` 不再碰活库。详见 §6。
+
+## 2. 差距表（逐条对路线 §3）
+
+| # | 路线 §3 要求 | 现状 | 证据（只算已核对） | 说明 |
+|---|---|---|---|---|
+| 1 | 原始证据（用户原话/文件/工具输出+指针）与派生概括、推断分层；概括可重生成，证据不丢 | **缺失**（仅有粗粒度来源标签） | `lib/memory.mjs:31-37` 的 `memories` 18 列无 provenance/evidence；`lib/memory.mjs:38-40` `memory_events` 只有 seq/ts/op/id/payload；`lib/memory.mjs:145-150` 写入只记 `source_session`；`lib/memory.mjs:198-214` update 只写新值和 patch，不保存旧内容；`lib/index.js:127-140` remember 无证据/provenance 参数；`lib/index.js:113-121` read 只返回 content/status/corrected/replaced_by/refuted_by | 8511 条里 8501 条有 `source_session` 字符串（370 个值），它只是来源标签，不能定位到消息/文件行；`edit_history` 只 98 条且 update 不维护；`memory_events` 的 upsert/update/archive 是操作日志，不是原始证据。没有"派生 summary 从哪些证据生成、能否重算"的记录。 |
+| 2 | 时效/适用范围/复核时间 + 冲突与取代关系；检索先看现行/过期/反证；不能让最后写入静默覆盖 | **部分** | 已有 `status`/`last_verified_at`/`replaced_by`/`refuted_by`/`corrected`（`lib/memory.mjs:31-37`）；但无 `valid_until`/`review_by`/`scope`。`searchMemories` 只按 opts.status 过滤（`:86-88`），semantic 只 active（`:258,268`）无时效；`searchMemoriesHybrid` 仅 RRF（`:281-298`）无时效/反证/来源项。`rememberMemory` 同内容查重会静默合并 keywords+importance（`:129-144`）且无事务；`replaces` 对不存在的旧 id 静默忽略（`:152-157` 只在 update 成功时收入 archived）；`updateMemory` 直接 UPDATE 覆盖且 event 只存新 patch（`:212-214`）；`memory_read` 的 render 只看 `refuted_by`，不看 `replaced_by`（`lib/index.js:101`）；`refuted_by` 全库 0 条，路径未走通 | `status` 能挡 archived/stale（首轮 forbidden 0/9 正是默认 active 过滤的功劳），但 `active` 里过期/被反驳/冲突的条目没有任何自动识别；`replaced_by` 只是旧条上一根指针，无原因/关系史；`updateMemory` 可直接改内容，旧判断不可恢复。检索没有"现行/过期/反证"分层，也没有最后写入覆盖保护。 |
+| 3 | 固定真实评测集（含反例和"没有答案"），测命中、错引、旧条误用；真实使用反馈影响排序 | **缺失** | 旧 `default-workspace/self/accept/retrieval-eval.mjs:11,15` 默认读 `retrieval-cases.json`（实测 9 条）并调用 `self/search/hybrid-q.mjs`，**完全不经过 Honeykeep**；`checks/memory-*.check.mjs` 是对临时副本的功能判据（如 `memory-semantic.check.mjs:49-75` 硬编码断言），不是固定质量评测集；`lib/memory.mjs:114` keyword 只按 `score→updated_at`，`:287-296` hybrid 只按 RRF，`searchMemoriesSemantic` 无阈值取 topK；`memory_events` 无读/引用事件；`stats` 只有计数 | 没有可复跑的固定真实 case 集，也没有"命中/错引/旧条误用/无答案误报"的测量口径；排序完全不用真实使用结果，甚至没有记录"哪些记忆被选中/引用"的最小表。 |
+| 4 | 用行为结果衡量记忆是否有用，不数条数/向量数 | **缺失** | `lib/memory.mjs:219-227` `stats()` 只返回 total/events/byLevel/byStatus；`stats()` 是库存；`lib/memory-dream.mjs:36-83` 产近重复候选报告；`lib/memory-hit.mjs:27-84` 只做关键词注入，无任何结果回流 | 当前没有任何"用了记忆后任务是否更容易成功/是否误用旧判断"的度量。条数、向量数、事件数都是库存指标，按 §3 不能当成绩。 |
+
+## 3. 最小增量设计（additive / backcompat）
+
+总原则：**不推翻现有两表、18 列和 10 个导出签名**；新东西全部是"新表 + 可空列 + 新可选参数/字段"。旧数据不回填、不猜。所有 `ALTER TABLE ADD COLUMN` 只加可空列（SQLite 常数时间），新表 `CREATE TABLE IF NOT EXISTS`；`open()` 里用 `PRAGMA table_info` 幂等补列，迁移放在事务里并先做在线备份。
+
+### 3.1 证据分层（对应差距 #1）
+
+**新表 `memory_evidence`（append-only，只放指针 + 短摘录，不放全文）**
+
+```sql
+CREATE TABLE IF NOT EXISTS memory_evidence (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  memory_id TEXT NOT NULL,              -- 不设 FK CASCADE：归档/删除记忆不删证据
+  kind TEXT NOT NULL CHECK (kind IN ('user_quote','file','tool_output','doc','session','other')),
+  pointer TEXT NOT NULL,                -- 规范化定位串（见下）
+  excerpt TEXT,                         -- 可选短摘录，<= 240 字符，单行；禁止全文
+  excerpt_sha256 TEXT,                  -- 摘录或源片段校验（无摘录时为空串）
+  captured_at INTEGER,
+  source_session TEXT,
+  dedupe_key TEXT NOT NULL UNIQUE       -- sha256(memory_id | kind | pointer | excerpt_sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_memory ON memory_evidence(memory_id);
+```
+
+**`memories.provenance`**：可空 TEXT，语义枚举：
+
+| 值 | 含义 | 证据要求 |
+|---|---|---|
+| `stated` | 用户明确说过 | 至少 1 条 `user_quote` 证据 |
+| `observed` | 从文件/工具输出/文档直接看到 | 至少 1 条 `file` / `tool_output` / `doc` / `session` |
+| `derived` | 对证据的概括、摘要、改写，可由证据重生成 | 至少 1 条证据；证据保留 |
+| `inferred` | 模型推断/判断，不是原话 | 可 0 条；有则附上 |
+| `unknown` | 旧数据或调用方未标注 | 不要求 |
+
+`provenance` 为 NULL 的旧行在 API 层一律映射为 `unknown` + `evidenceCount: 0`；**不猜测、不批量回填**。`source_session` 保留为粗粒度来源，不冒充证据指针。
+
+**指针格式（统一、可去重、可失效检测）**，示例均合成：
+
+- 会话消息：`session:<sessionId>#seq=<n>`（对应会话 jsonl 的 seq；不写正文）
+- 文件片段：`file:<workspace 相对路径>#L<start>-<end>@sha256:<12hex>`（纯读，路径带行号与片段哈希）
+- 工具输出：`tool:<toolName>@<sessionId>#seq=<n>`
+- 外部文档/网页：`doc:<url>#<accessedAt>`
+- 归一化规则：反斜杠转 `/`、去掉行尾空白、指针去重键由 `kind+pointer+excerpt_sha256` 计算；同一记忆重复写同一条证据是 no-op（返回已有 id）。
+
+**为什么只放指针+短摘录，不放全文**：全文在会话日志/文件源里，复制进 SQLite 会（a）放大隐私面（库备份/`memory_read` 输出/评测日志都可能带出原话），（b）体积按证据量线性膨胀且可能 2× 存储。要求：
+
+- `excerpt` 硬上限 240 字符（工具层截断拒绝超长），单条记忆正常 ≤ 8 条证据、读取最多返回 20 条；
+- 禁止二进制/整文件/整段工具输出入库；只允许 `pointer + excerpt_sha256`；
+- 证据行只插入；脱敏时只能将 `excerpt` 置空（保留 pointer 与哈希）；**归档/删除派生记忆不删证据**；
+- 模糊化处理：证据指针和摘录与 `memory.db` 同敏感级，默认不打印、不进公开仓、评测只输出计数；`memory_search`/注入块只返回 `evidenceCount` 和指针标签，不回显摘录（`memory_read` 才看）。
+- 可重生成：`derived` 记忆的内容重生成函数（后续实现 `regenerateMemory`）只读取其 `memory_evidence` 再写 `memories.content`；重写前把旧派生内容 `before` 快照写入 `memory_events`，证据行永不移除。若将来需要固定 prompt/模板版本，再评估加一张极小的 `memory_derivations(memory_id, recipe, generated_at)`——**本轮先不加**，避免过度设计。
+
+**改动位置**：`lib/memory.mjs`（`open()` 建表/迁移、`rememberMemory` 增可选 `provenance`/`evidence` 校验与事务写入、`updateMemory` 允许改 provenance、`loadMemories`/search 带出 `provenance`；新增 `addEvidence`/`readEvidence` 内部函数）；`lib/index.js`（`memory_remember` 新增可选 `provenance`/`evidence`；`memory_read` 与 `memory_search` 结果增加 `provenance`/`evidenceCount`，`memory_read` 增加 `evidence` 数组）。都不改旧参数行为。
+
+### 3.2 时效 / 适用范围 / 复核（对应差距 #2 前半）
+
+**新增可空列到 `memories`**（与 provenance 同一次幂等迁移）：
+
+| 列 | 类型 | 语义 |
+|---|---|---|
+| `scope` | TEXT NULL | 适用范围的人读条件（≤200 字符），如"仅本机 Windows / 仅项目 X"；`project`/`level` 继续做机器过滤，v1 不解析自由文本 |
+| `valid_until` | INTEGER NULL | 硬过期时间（epoch ms）；到点后该条**不再是现行**。NULL=未声明硬过期 |
+| `review_by` | INTEGER NULL | 下次复核时间（epoch ms）；到点只提醒，**不等于失效**（与 126 条原则一致：复审到期 ≠ 不是现行） |
+| `provenance` | TEXT NULL | 见 §3.1 |
+
+`last_verified_at` 复用现有列；`status` 三态（active/stale/archived）不新增状态值；`replaced_by`/`refuted_by` 保留。
+
+**检索行为（先看现行 / 过期 / 反证）**，设 `now=Date.now()`，定义 `isCurrent(row, now)`：
+
+```
+status === 'active'
+&& (valid_until == null || valid_until > now)
+&& !replaced_by
+&& !refuted_by
+```
+
+- 默认检索（`status` 省略或 `active`）只返回 `isCurrent` 行；每条结果带 `freshness: 'current' | 'review_due'`、`reviewBy`、`validUntil`、`scope`、`provenance`、`evidenceCount`。`review_due` 仅是标签，排在同等相关度的 current 之后（只作同分 tie-break，不压过相关度）。
+- 有 `valid_until` 已过期、或 active 但被 `replaced_by`/`refuted_by` 指向的行：不进入默认 `results`（不再被当现行引用）。响应增加不泄漏正文的 `suppressed: { expired, superseded, refuted, reviewDue }` 计数；要查看完整内容必须显式 `status:'all'`（或后续 `include_not_current`），返回时一律带 `freshness: 'expired'|'superseded'|'refuted'` 并排在现行组之后。`status:'stale'`/`'archived'` 仍可显式查看。
+- `status:'all'` 的分组规则：先现行组（带 reviewDue 标），再非现行组（带原因标），不把过期/被反驳的条目静默混进现行 top-k。
+- 复审提醒：`memory_read`/`memory_search` 带 `reviewBy`/`reviewDue`；`stats()` 增加 `expired`、`reviewDue` 等库存计数（不是成绩）；`memory-dream` 报告追加只读"复核到期候选"列表，不自动改状态、不自动归档。真正的主动提醒可后续挂到 `dsh-self-brief` 的 pre-step，但本轮不做。
+- 写入口接受 `scope`、`valid_until`、`review_by`、`last_verified_at`（整数 ms 或 ISO-8601，统一存 ms）；`memory_update`/`memory_remember` 校验 `valid_until > created_at` 之类只做非法值拒绝，不自动改状态。
+
+**验收点**：临时库写入 `active + valid_until(过去)` → 默认查不到、`suppressed.expired=1`、`status:'all'` 查得到且 `freshness:'expired'`；`review_by(过去)` 仍可查且 `reviewDue:true`；`refuted_by` 非空的 active 行默认不出现；`scope`/`provenance` 原样回读。对应未来 case 类型：过期旧条反例、复核提醒、反证。
+
+### 3.3 冲突 / 取代 / 禁止静默覆盖（对应差距 #2 后半）
+
+**新表 `memory_relations`（append-only；`replaced_by`/`refuted_by` 是向后兼容的投影）**
+
+```sql
+CREATE TABLE IF NOT EXISTS memory_relations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_id TEXT NOT NULL,                -- 取代/反驳/冲突的发起方（新条）
+  to_id TEXT NOT NULL,                  -- 被取代/被反驳/与它冲突的旧条
+  rel TEXT NOT NULL CHECK (rel IN ('replaces','refutes','conflicts_with')),
+  reason TEXT,                          -- 可选短原因（非正文）
+  created_at INTEGER NOT NULL,
+  UNIQUE(from_id, to_id, rel)
+);
+CREATE INDEX IF NOT EXISTS idx_relations_to ON memory_relations(to_id);
+```
+
+**写入口规则（`rememberMemory` / `updateMemory` / 工具层）**：
+
+1. **事务化**：一次 `remember`/`update` 的插入、归档旧条、关系写入、事件写入全部在同一 SQLite 事务；任一步校验失败则整体回滚（现状 `rememberMemory:145-157` 先插新条再逐条 `updateMemory`，中途失败会留半成品）。
+2. **`replaces` 显式才生效**：`replaces:[旧 id]` 先校验每个旧 id 存在、当前 active、未被别的条目取代；全部合法才写新条 + 事务内把旧条置 `archived`、`replaced_by=新 id`、写 `memory_relations('replaces')` 与事件。目标不存在/已归档/已取代 → 返回 `{ok:false, reason:'bad_replaces_target'}` 且**不写新条**（现状静默忽略，`memory_events` 也不会留完整原因）。
+3. **`refutes` 显式反驳**：`remember/update` 接受 `refutes:[旧 id]`（或 update 现有 `refuted_by`）；写 `memory_relations('refutes')`、`refuted_by=新 id`、事件；被反驳的 active 行按 §3.2 不再算现行。`refuted_by` 不再只由人工随手改。
+4. **`conflicts_with` 显式声明冲突**：接受 `conflicts_with:[id]`，只写 `memory_relations('conflicts_with')`；两条都保持 active，但 `memory_read`/`memory_search` 带 `conflictsWith` 标记，**不自动选一边、不自动归档、不 latest-wins**。默认写入（不带任何显式关系）只新增一行，**绝不修改或归档已有行**；"最后写入"最多多一条并列候选，不会静默覆盖旧判断。
+5. **查重合并不得静默**：现状同 level/project 归一内容相同会复用旧 id 并把 keywords/importance 改成并集/最大（`lib/memory.mjs:137-144`）。保留合并兼容，但必须把变更前值写入事件 payload（`before:{keywords,importance,...}`）、返回 `{deduped:true, merged:{...}}`，且只允许动关键词/importance，**不许碰 content/status/provenance/validity**。更严格的 `merge:false` 留作后续选项，不默认改旧行为。
+6. **`updateMemory` 防静默覆盖**：任何内容/标题/关键词/importance/status/关系字段变更都先把 `before` 快照（只存变更字段的旧值）和可选 `reason` 写进 `memory_events` 的 payload，再 UPDATE；旧内容可从事件恢复，不再只留新内容（现状 `:214` 只 `JSON.stringify(patch)`）。增加可选乐观锁 `expected_updated_at`：与库中当前 `updated_at` 不一致则拒绝 `{ok:false, reason:'stale_write'}`，不写任何东西。
+7. **读侧**：`memory_read` 返回 `supersededBy` / `refutedBy` 两种关系、目标状态和 `relations` 数组；render 明确写"已被 X 取代/反驳"；`memory_search` 现行结果不混入被取代/反驳行（§3.2），带冲突的现行行显示 `conflicts: n`。`memory_project` 同样只取现行行。
+8. **兼容**：旧代码只认 `replaced_by`/`refuted_by`/`status`，这些列继续维护；新表不影响旧 writer；旧数据已有 33 条 `replaced_by`（旧条已 archived）无需迁移，只有 0 条 `refuted_by` 属于未练习路径。
+
+**验收点**：临时库单测：`remember(replaces:[old])` 原子成功，旧条 archived+replaced_by+relations+事件；target 不存在/已 archived 时新条未插入且返回 ok:false；`refutes` 后 active 旧行默认不出现；`conflicts_with` 后两条都在、带标记且不自动归档；`updateMemory` 后能从 `memory_events` 还原 before；`expected_updated_at` 过期时拒绝且无变化；查重合并事件含 before；旧 33 条 `replaced_by` 仍被默认过滤。
+
+### 3.4 真实使用反馈（对应差距 #3 后半 + #4）
+
+**新表 `memory_usage`（append-only，不存原始 query/正文）**
+
+```sql
+CREATE TABLE IF NOT EXISTS memory_usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  memory_id TEXT NOT NULL,
+  signal TEXT NOT NULL CHECK (signal IN ('cited','outcome_good','outcome_bad','superseded','refuted')),
+  actor TEXT,                          -- 'user' | 'verifier' | 'agent'
+  task_id TEXT,                        -- 一次任务/评测的稳定标识
+  turn_id TEXT,                        -- 去重键：同任务同轮同记忆只记一次
+  outcome TEXT,                        -- 外部可核对的结果标签（如 verified/accepted/failed）
+  query_hash TEXT,                     -- 可选，本地盐后的归一 query 哈希；不存 query 原文
+  meta TEXT                            -- 可选小 JSON；禁止存正文/摘录
+);
+CREATE INDEX IF NOT EXISTS idx_usage_memory ON memory_usage(memory_id, ts);
+```
+
+**最小可行信号（v1 只收 5 种）**：
+
+- 自动信号：`memory_remember`/`update` 的 `replaces`/`refutes` 成功时，给被取代/被反驳的旧记忆各追加 `superseded` / `refuted`（强负信号，自动落库，不依赖 agent 自觉）；旧条同时按 §3.2 从现行结果剔除。
+- 显式信号：新增一个 additive 工具 `memory_feedback`（或先在 `index.js` 暴露可选参数；**不新增第七个工具也可以先复用现有写入路径**，实施时二选一，需先写红测试）：`{memory_id, signal:'cited'|'outcome_good'|'outcome_bad', task_id, turn_id?, outcome?}`。`cited` 只表示"确实在当轮回答/决策里引用了"，属弱信号；`outcome_good/bad` 必须带外部可核对的结果来源（verifier 的红绿结果、任务验收、用户明确确认），`actor:"agent"` 的自评不算硬结果。
+- **不收集**：曝光/排名展示（`shown`）、点击率、条数、向量数、返回条数；这些会鼓励多召回和刷分，不是有用性证据。不存原始 query 正文（要关联时只存带本地盐的 `query_hash`）。
+
+**如何影响排序（有界、不覆盖硬过滤）**：
+
+- 先过 §3.2 的现行过滤（过期/被取代/被反驳永不因反馈复活），再算相关性分 `S_rel`（keyword/hybrid/semantic 现有分或 RRF）。
+- 每个记忆计算收缩后的使用分：`usage = (w_good*G + w_cited*C - w_bad*B - w_sup*Sup - w_ref*Ref) / (G+B+C+Sup+Ref + m0)`，`m0≈5`；`outcome_good` 权重 > `cited`；`superseded`/`refuted` 主要由硬过滤生效，不靠分数抵消；按 60 天半衰期时间衰减，同 `task_id+turn_id+memory_id` 去重，单记忆 30 天内最多计 20 条加权事件。
+- 排序用小幅乘子/加分：`S' = S_rel * (1 + α * clamp(usage,-1,1))`，`α≈0.1`（初始保守，可配置）；只在相关性接近时改变名次，不能把不相关条目抬进 top-k。**`outcome=None` 时 usage=0，排序与现在完全一致**。
+- 防自证/刷分：agent 自己反复 `cited` 不增加 `outcome_good`；`cited` 权重低且同轮去重；`outcome_good/bad` 需要记录 `outcome` 与外部来源；反馈写入本身不得由检索结果文本自动生成；禁止用"多写记忆"或"多被引用"当 KPI。
+- 行为结果度量（对应差距 #4，**不在本轮实现**）：固定一组真实任务（含需复用旧判断、需拒绝过期条、需说清冲突、应回答"不知道"），分别在记忆开/关或旧/新排序下跑，验收任务级结果：正确复用率、旧判断误用率、冲突披露率、无答案弃答率、任务成功率；任务结果来自会话记录/验收脚本，不从 `stats()` 推。上线反馈排序前先用该行为集拿基线，避免只优化离线命中率。
+
+**验收点**：临时库单测（两条同等相关的现行条，注入 `outcome_good`/`outcome_bad`，验证 top1 只在多次独立结果后按有界幅度变化）；同轮重复 `cited` 只计一次；`superseded`/`refuted` 条不因 usage 回到现行结果；`query_hash` 不含原文；清空使用表时排序与当前基线一致；另建行为级评测（后续）。
+
+### 3.5 每项验收处与大致改动文件
+
+| 路线项 | 验收处（先红后绿） | 改动文件 |
+|---|---|---|
+| 1 证据分层/可重生成 | `test/honeykeep.test.mjs`（或新增 `test/memory-evidence.test.mjs`）临时库：证据插入/去重/上限、provenance 读写与旧行 `unknown`、证据归档不丢、派生证据要求、event before 快照；`scripts/memory-eval.mjs` 增加 provenance/evidence 断言（后续） | `lib/memory.mjs`（DDL/迁移、remember/update/load、证据函数）；`lib/index.js`（remember 参数；read/search 输出字段）；`lib/memory-hit.mjs`（只带标签不带摘录） |
+| 2 时效/复核/冲突取代 | 临时库单测：过期不出现/`status:all` 带标、review_due 仍现行、refuted/replaced 不进现行、replaces 原子与非法 target 回滚、conflicts_with 双活带标、update before 恢复、乐观锁；评测新增 expired/refuted/active-active 冲突 case 并过门禁 | `lib/memory.mjs`（DDL、search filters、remember/update、stats、dream 读侧）；`lib/index.js`（参数/返回字段、read render、`memory_project` 过滤）；`lib/memory-dream.mjs`（review 列表，只读） |
+| 3 固定真实评测 + 使用反馈 | 本轮 `scripts/memory-eval.mjs` 已可复跑固定集；后续 `test/memory-usage.test.mjs` 验证反馈落库/去重/有界排序、不能复活非现行；评测加反馈前后对照（同一 case 集冻结） | `scripts/memory-eval.mjs`（已加）；`lib/memory.mjs`（`memory_usage` 表、排序乘子）；`lib/index.js`（`memory_feedback` 或写入信号） |
+| 4 行为结果度量 | 另建真实任务行为验收（记忆开/关 A/B、固定评分 rubric、至少 N 个跨会话/跨窗口任务）；不看 `stats()` 条数/向量数 | `default-workspace/checks/` 或 `docs/` 下的行为验收脚本/报告（本轮未做，不声称有） |
+
+## 4. 固定真实评测基线（`scripts/memory-eval.mjs`）
+
+### 4.1 为什么旧评测不算
+
+- `default-workspace/self/accept/retrieval-eval.mjs:11,15` 默认读 `retrieval-cases.json`（**实测 9 条**），逐条 `execFileSync` 调 `self/search/hybrid-q.mjs`，对象是旧的 15 万条全文直搜，不是 Honeykeep 的 `searchMemories*`。
+- `default-workspace/checks/memory-*.check.mjs` 是对临时副本的功能判据，含若干硬编码样例，只证明"某几个样例/通道活着"，没有 `没有答案`、`错引`、`旧条误用` 的可复跑基线与门槛；且它们的断言是功能性质的，不能当质量指标。
+- 旧检查还踩过 env 坑：宿主继承 `HONEYKEEP_DB/HONEYKEEP_VEC_DIR`（以及本机实测存在的 `HONEYKEEP_EMBED_DIR`）都指向生产；`lib/memory.mjs:25-26` 的优先级是 `HONEYKEEP_DB > MEMORY_DB`，`:234` 是 `HONEYKEEP_VEC_DIR > MEMORY_VEC_DIR`，`lib/embed-3ch.mjs:19-20` 是 `HONEYKEEP_EMBED_DIR ?? MEOW_EMBED_DIR`。只设 `MEMORY_DB` 仍会打到生产（card-114 的 10:27 事故）。`checks/memory-tools.check.mjs:12-15`、`memory-semantic.check.mjs:40-44`、`memory-dedupe.check.mjs:33-35`、`memory-dream.check.mjs:45-47` 因此都要同时钉两个别名。新 runner 在 import 前把全部别名钉到临时副本并在 worker 里断言。
+
+### 4.2 用例格式（真实查询文本只放临时目录）
+
+`scripts/memory-eval.mjs` 只读一个 JSON 用例文件；含私人查询文本的 `cases.json` 放 `default-workspace/tmp/honeykeep-mem-audit/`（不入仓）。格式（用合成的"蓝色茶壶"示例）：
+
+```json
+{
+  "version": 1,
+  "name": "honeykeep-real-baseline-YYYYMMDD",
+  "k": 5,
+  "gate": { "hitAtKRate": 0.8, "hitAt1Rate": 0.6, "misquoteRate": 0.2,
+            "forbiddenHits": 0, "scopeLeaks": 0, "noAnswerFalsePositive": 0 },
+  "cases": [
+    { "id": "kw-01", "type": "keyword-hit", "query": "蓝色茶壶 放在哪个窗台？",
+      "expected": ["own-demo-a"], "acceptable": [], "forbidden": [], "params": {} },
+    { "id": "ph-01", "type": "paraphrase-hit", "query": "茶壶嘴朝着哪边？",
+      "expected": ["own-demo-a"], "acceptable": [], "forbidden": [], "params": {} },
+    { "id": "ns-01", "type": "negative-stale", "query": "旧说法……",
+      "expected": ["own-demo-new"], "forbidden": ["own-demo-old"], "params": {} },
+    { "id": "cl-01", "type": "conflict-latest", "query": "现行结论……",
+      "expected": ["own-demo-new"], "forbidden": ["own-demo-old"], "params": {} },
+    { "id": "sp-01", "type": "scope-project", "query": "只在某项目内……",
+      "expected": ["own-demo-b"], "params": { "project": "示范项目" } },
+    { "id": "na-01", "type": "no-answer", "query": "库里没有的虚构问题……" }
+  ]
+}
+```
+
+- `expected` / `forbidden` 都是 **id 前缀**（不是完整 id；输出也不打印）；`expected` 非空为可答题，为空且 `type=no-answer`（或带 project 的范围反例）为应空题。`params` 支持 `project/level/status/days`，原样传给库函数。
+- 固定集共 **31 条**（2026-12-17 快照手工构造）：`keyword-hit` 6、`paraphrase-hit` 7、`negative-stale` 4、`conflict-latest` 5、`scope-project` 4（其中 1 条 project 范围内无答案）、`no-answer` 5。可答 25 条；应空 6 条；带 `forbidden` 旧条 9 条（4 stale + 5 archived/replaced 旧条）。每条 `expected`/`forbidden` 在快照里恰好匹配一行且状态/层级已核对。
+- **构造边界（必须说清）**：这些 query 是审计者看过条目后手写的，不是盲测或真实用户原话；`conflict-latest` 用的是 33 条 `replaced_by` 中 5 对"旧条已 archived、新条 active"，**不是 active-active 矛盾对**（当前全库没有结构化的 active 冲突标注）；`negative-stale` 用 4 条 stale 旧条与其重叠的 active 新条。它测的是检索层，不代表 8511 条全部主题，也不是行为级评测。扩展时应补真实使用里问过的问题、独立标注者、active-active 冲突和过期/反驳新语义的 case。
+
+### 4.3 指标定义与 pass/fail 线
+
+对每个 mode，先按 case 取 top-k（默认 k=5；三模式分别对应 `searchMemories`、`searchMemoriesHybrid`、`searchMemoriesSemantic`）：
+
+- **hit@1 / hit@5**：可答 case 中，top1 / top-k 内有结果 id 以某个 `expected` 前缀开头；分母为可答 case 数（25）。
+- **MRR**：可答 case 首个命中排名的倒数和 ÷ 25；未命中记 0。
+- **错引（misquote）**：可答 case 有返回结果但 top1 既不匹配 `expected` 也不匹配 `acceptable` 的比例；分母 25。空返回不是错引（是漏召回，体现在 hit 上）。
+- **旧条误用（forbiddenHits）**：top-k 里出现任何 `forbidden`（stale/archived 旧条）的 case 数；分母是带 forbidden 的 9 条。
+- **范围泄漏（scopeLeaks）**：带 `project` 过滤时，返回结果里 project 不匹配过滤的项目条数之和。
+- **无答案误报（noAnswerFalsePositive）**：`expected` 为空的 case 中返回 ≥1 条的比例/条数；分母 6（5 条 no-answer + 1 条 scope 反例）。
+- **延迟**：每条 query 一次搜索调用耗时（ms，含首次冷启动）；报告 first/p50/p95/max/total。本轮顺序 keyword→hybrid→semantic，因此 hybrid 的 first=672.5ms 包含嵌入运行时冷加载（semantic 的 first 已暖）。延迟随机器负载波动，命中类数字在同一快照+用例上是确定性的。
+
+**门禁（v1，固定在用例 `gate` 与 runner 默认值里，按 mode 分别判）**：
+
+```
+hitAtKRate >= 0.80   hitAt1Rate >= 0.60   misquoteRate <= 0.20
+forbiddenHits <= 0   scopeLeaks <= 0     noAnswerFalsePositive <= 0
+```
+
+即：可答至少 20/25 进 top5、至少 15/25 排第一；错引不超过 5/25；旧条命中 0；范围泄漏 0；无答案 6 题一题都不能硬凑。runner 默认门禁失败退出码 1；`--report-only` 只报告不改退出码（用于记录当前基线）。
+
+### 4.4 实际基线（真实快照 + 临时副本，2026-12-17T02:56:41Z–02:57:00Z）
+
+运行方式（本机；完整命令见 §5 回报）：从 `~/.dsh/honeykeep/memory.db` 只读 backup、复制 `vectors.json` 到临时目录；`embed-runtime` 先复制到 `tmp/honeykeep-mem-audit/embed-runtime`（580,974,662 B / 3153 文件）；runner 子进程实际使用临时 DB + 临时向量目录 + 临时 embed 副本。`embedRuntimePresent(temp copy)=true`，未触发静默退化。
+
+| mode | hit@1 | hit@5 | MRR | 错引 top1 | forbidden 旧条 | scopeLeak | 无答案误报 | 延迟 first/p50/p95 (ms) | 门禁 |
+|---|---|---|---|---|---|---|---|---|---|
+| keyword | 0.64 (16/25) | 0.68 (17/25) | 0.66 | 8/25 (0.32) | 0/9 | 0 | 4/6 (0.667) | 130.4 / 113.9 / 131.0 | **FAIL** |
+| hybrid | 0.68 (17/25) | 0.88 (22/25) | 0.756 | 8/25 (0.32) | 0/9 | 0 | 5/6 (0.833) | 672.5 / 297.6 / 327.1 | **FAIL** |
+| semantic | 0.76 (19/25) | 0.92 (23/25) | 0.827 | 6/25 (0.24) | 0/9 | 0 | 6/6 (1.000) | 157.9 / 167.8 / 186.2 | **FAIL** |
+
+按 case 类型（hit@1 / hit@5；错引数；无答案误报数）：
+
+| 类型 | n | keyword | hybrid | semantic |
+|---|---|---|---|---|
+| keyword-hit | 6 | 6/6, 6/6；错引 0 | 6/6, 6/6；错引 0 | 6/6, 6/6；错引 0 |
+| paraphrase-hit | 7 | 0/7, 0/7；错引 6 | 1/7, 4/7；错引 6 | 4/7, 5/7；错引 3 |
+| negative-stale | 4 | 3/4, 4/4；错引 1；forbidden 0/4 | 4/4, 4/4；错引 0；forbidden 0/4 | 2/4, 4/4；错引 2；forbidden 0/4 |
+| conflict-latest | 5 | 4/5, 4/5；错引 1；forbidden 0/5 | 3/5, 5/5；错引 2；forbidden 0/5 | 4/5, 5/5；错引 1；forbidden 0/5 |
+| scope-project | 4 | 3/3, 3/3；无答案误报 0/1 | 3/3, 3/3；无答案误报 1/1 | 3/3, 3/3；无答案误报 1/1 |
+| no-answer | 5 | 误报 4/5 | 误报 4/5 | 误报 5/5 |
+
+**怎么读这组数字（不要把 FAIL 归因于机器或 gate）**：
+
+1. **默认 keyword 模式（`memory_search` 不带 mode 的默认）换说法直接 0/7**，因为 `searchMemories` 只做字面分词+关键词包含（`lib/memory.mjs:104-111`），且 `memory-hit` 只按 keywords 命中（`lib/memory-hit.mjs:27-59`）。keyword-hit 6/6、negative-stale 4/4 说明字面/status 过滤有效，但真实用户不会总把关键词原样说出口。
+2. **semantic/hybrid 可答召回较好（0.88/0.92），但 top1 错引 8/25、6/25**：换说法 7 题里 hybrid 仅 1 题排第一、semantic 4 题排第一；能找到但排不对，不满足"命中+不误引"。
+3. **无答案题大面积误报是最大硬伤**：semantic 6/6 全有返回（`searchMemoriesSemantic:275` 直接 `cosineTopK`，无任何最低相似度门槛；`lib/embed-3ch.mjs:148-160` 同样取 topK）；hybrid 5/6（keyword 通道为空，但 sem 阈值 0.5 仍放过）；keyword 4/6（不是正文命中：探针确认这 4 条无答案 query 的正文 term 命中为 0，全部是 `searchMemories:107-111` 的"query 包含某条记忆的 keyword 就加分"，命中了泛词/短词；`na-03` 关键词匹配 0 才空）。这说明"不许硬凑"目前没有底线。
+4. **旧条/scope 反例目前靠 status 过滤过关**：forbidden 0/9、scopeLeak 0；但这只证明 archived/stale 被默认 `status=active` 挡住、project 精确过滤生效。`refuted_by` 全库 0、没有 active-active 冲突 case、没有过期/复核字段，所以这两项**不能**当作"冲突/时效已满足"的证据。
+5. **latency**：keyword 约 110ms、semantic 约 170ms、hybrid 约 300ms（本机暖缓存 p50；含 16MB 向量缓存每次读取与嵌入）；这些是延迟观测，不是质量成绩。三模式门禁均 FAIL：keyword 输在 hit@5、错引率、无答案误报；hybrid 输在错引率、无答案误报；semantic 输在错引率、无答案误报。
+
+**守卫证据**：最终基线（02:56:41Z–02:57:00Z）的 runner `guard.atStart/atEnd` 记录活库与向量 `sha256/size/mtimeNs` 前后全部相等：`memory.db` = `6f08d341440fa90eccfe3b2606981230ac9e44dce9aae449111e15ec301f2f49`（还原后的逻辑快照文件）、`vectors.json` = `7896160707e4f96c59f2c1de0f49bda0cc69b90edbc9c439872a1f11d5e17823`；`liveUnchanged=true`。更早的 02:50:51Z–02:51:08Z 运行同样前后未变（当时文件 hash `f31f132e…`）。报告 JSON 在 `default-workspace/tmp/honeykeep-mem-audit/baseline-report-final.json`（及更早的 `baseline-report.json`；只含聚合、case 别名、延迟、哈希，不含 query/正文/完整 id）。
+
+## 5. 复跑方式与本轮实际执行记录
+
+在 clean 仓根目录：
+
+```powershell
+# 1) 准备好临时 embed-runtime 副本（只做一次；本机本轮已复制到 tmp\honeykeep-mem-audit\embed-runtime）
+robocopy "$HOME\.dsh\honeykeep\embed-runtime" "<tmp>\embed-runtime" /E
+
+# 2) 跑基线（--cases 指向临时/私有目录；不要放公开仓）
+node scripts/memory-eval.mjs `
+  --live-db "$HOME\.dsh\honeykeep\memory.db" `
+  --vec-file "$HOME\.dsh\honeykeep\memory-vec\vectors.json" `
+  --embed-dir "<tmp>\embed-runtime" `
+  --cases "<tmp>\cases.json" `
+  --out "<tmp>\baseline-report.json" `
+  --report-only --verbose
+
+# 3) 不加 --report-only 即门禁模式（本轮实测 keyword：退出码 1）
+node scripts/memory-eval.mjs --live-db ... --vec-file ... --embed-dir ... --cases ... --modes keyword
+```
+
+本轮实际跑过且为真的结果：
+
+- `node --check scripts/memory-eval.mjs` → 0；补上环境隔离后 `node --test test/honeykeep.test.mjs` → 9/9 pass、`node --test` → 10/10 pass（含 `live-copy-drill.mjs` 无参空跑），跑前/跑后活库 sha256 都是 `6f08d341…`、向量 `78961607…` 未变。10:54 的首次重跑曾因旧单测未隔离而 1/9 fail 并误写活库，详见 §1/§6。
+- 快照统计脚本读取只读临时副本：`integrity_check=ok`、8511 条 memories / 25554 条 events；`replaced_by=33` 全部 archived、0 悬空；`refuted_by=0`；无 evidence/usage 表。
+- 基线（final，02:56:41Z）：三模式均 `gate: FAIL`，`liveUnchanged=true`；`--report-only` 退出 0；单独跑 `--modes keyword` 不带 report-only → 退出 1（门禁生效，10:50 左右以同一固定集验证）。
+- 最终基线跑前跑后生产文件：`memory.db` sha256 `6f08d341440fa90eccfe3b2606981230ac9e44dce9aae449111e15ec301f2f49`、`vectors.json` sha256 `7896160707e4f96c59f2c1de0f49bda0cc69b90edbc9c439872a1f11d5e17823` 相同；快照备份只读源库。完整来源链：原始活库 `f31f…`（10:37/10:51 守卫）→ 10:54 误写为 `25b3…` → 10:56 从 10:37 只读备份还原为 `6f08…`（逻辑同 `f31f…`）→ final 基线 `6f08…→6f08…`。
+- 临时目录（不入仓，可复查/清理）：`default-workspace/tmp/honeykeep-mem-audit/` 含 `work/memory.db`、`work/memory-vec/vectors.json`、`embed-runtime/`（约 581MB）、`cases.json`、`baseline-report.json`、`baseline-report-final.json`、`candidate/probe` 草稿。公开仓只新增 `docs/MEMORY-UPGRADE.md`、`scripts/memory-eval.mjs`，改了 `test/honeykeep.test.mjs` 的 env 隔离，及 README 入口。
+
+## 6. 风险与未验证边界
+
+- **隐私**：`cases.json` 含真实查询文本、`work/memory.db` 是完整私人记忆副本、`embed-runtime` 只是公开模型但体积大；三者都不入仓、不进最终回复；临时目录用完可删。runner 输出已去掉 query/正文/完整 id，但 `--verbose` 会打印 case 别名与命中标志，不要把私有 case 的 id/构建说明一起贴到公开处。证据表 `excerpt` 是私人摘录，和 `memory.db` 同敏感级；注入块默认不回显摘录。
+- **Schema 迁移风险**：任何 `ALTER/CREATE` 前必须先对 live 做在线 backup 并保存 sha256/integrity 结果；迁移脚本要幂等（重复跑不报错）、只加可空列、不重建表；迁移失败或升级后发现回归，回滚 = 停运行时 → 用升级前备份还原 live 文件（并确认 -wal/-shm 已清/一致）→ 重启；不要用 `DROP COLUMN` 当常规回滚（SQLite 版本/依赖风险）。旧代码读 `SELECT *` 会多看到列但不使用；旧 writer 的 INSERT 列名固定，新列保持 NULL；新表旧代码忽略，混合版本期间可回滚。
+- **ESM/重启影响**：`lib/memory.mjs` 的 `DEFAULT_DB`（:26）、`VEC_DIR`（:234）和 `lib/embed-3ch.mjs:19-20` 的 `RUNTIME_DIR` 都是**模块加载时求值**；活插件 `dsh-memory-own` 静态 import `self/memory.mjs`（现为兼容壳，`self/memory.mjs:18-42` 只在 import 期间设默认 env，随后还原），改动 `lib/*.mjs`/`lib/index.js` 或 `self/memory.mjs` 后必须重启 DSH，热改 env 对已加载模块无效（ESM 缓存）。评测/测试必须在独立子进程、import 前设好全部 env，并像本轮一样核对 `RUNTIME_DIR`/vec/db 实际指向。`memory-hit` 被 `dsh-self-brief` 动态 import 也会被 ESM 缓存，改完要重启。
+- **实际踩中的测试隔离缺口（2026-12-17 10:54）**：原 `test/honeykeep.test.mjs:8-10` 只设 `HONEYKEEP_HOME`/`DSH_HOME`，在宿主已导出 `HONEYKEEP_DB` 时，`lib/memory.mjs:26` 的 `HONEYKEEP_DB > MEMORY_DB > HONEYKEEP_HOME` 让"临时库单测"直接读写活库，9 项里 1 项 fail 且误写 9 行/22 事件（后面连续两次 `node --test` 都命中）。已确认该时段无其他写入后，用 10:37 只读备份还原活库到相同逻辑内容（文件 sha 从 `f31f…` 变 `25b3…` 再变还原文件 `6f08…`；向量全程 `7896…` 未变）。修复：`test/honeykeep.test.mjs` 在 import 前把 `HONEYKEEP_DB/MEMORY_DB/DSH_MEMORY_HIT_DB/HONEYKEEP_VEC_DIR/MEMORY_VEC_DIR/HONEYKEEP_EMBED_DIR/MEOW_EMBED_DIR` 全部钉到临时路径。教训：**任何会 import `lib/memory.mjs` 的单测/脚本都必须在 import 前钉全别名；只设 `HONEYKEEP_HOME` 不算隔离**。同类风险还要在 `test/live-copy-drill.mjs` 之外的测试里逐个核对（它的无参空跑不 import 执行读写）。
+- **8511 条旧数据无证据**：全部按 `provenance=unknown` 兼容展示，不伪造、不批量推断；`last_verified_at` 虽 8483 条有值但只是历史写入时间，不能当"已复核/仍现行"；`active` 里可能含过期或互相矛盾的旧内容，本基线没有、也无法自动标出。`source_session` 只有 370 个粗值，无法据此反推消息级证据；不要按 `created_at/updated_at` 自动重写旧条。
+- **未验证 / 设计未实现**：本轮的 schema 字段、证据表、关系表、usage 表、`memory_feedback`、排序乘子全部只是设计，尚未写迁移/代码/测试；`edit_history` 现状不是审计轨迹；`memory_read` render 现在只看 `refuted_by`；`memory-hit` 的注入路径没有纳入本轮 runner（它只按 keywords 命中，换说法基本不注入，见差距表），后续需单独补行为验证；真实任务行为级基线本轮未做，不能用这组离线检索数字替代 §3 要求的行为结果。
+- **评测自身局限**：31 条小样本、作者手写且看过目标条目、单一标注、语义/冲突/过期类型覆盖窄；`no-answer` 成功标准选"返回 0 条"（如果未来设计允许返回"无答案但给出候选"需重新定义，不是现在偷偷放宽）；`semantic` 阈值/门禁不要为了变绿调低；换快照或换模型后必须重新记基线，不能和旧快照数字混比。
+- **反馈刷分风险**：若 v1 让 agent 自报 `outcome_good` 或把 `cited` 当正确性，会被"多写/多引用"自证；必须保留外部结果来源、每轮去重、上限、收缩与时间衰减，且反馈不得让过期/被反驳/被取代条复活。实现前先写红测试；在没有真实带标签的 outcome 数据前，宁可让 `usage=0` 不改变排序，也不要用曝光/点击/条数代替有用性。
+- **运行/资源**：临时 embed 副本约 581MB（磁盘占用），临时向量副本约 16.5MB；评测用 `os.tmpdir()` 下 `honeykeep-eval-*` 并自动清理（`--keep` 可留）。若 live 库期间被别的会话写入，runner 会报 `liveUnchanged=false` 退出 3，此时数字按快照算但必须重跑确认，不能硬说"未变"。
+
+## 7. 最小改动清单（优先级）与先别做
+
+**P0（下一步先做，按顺序）**
+
+1. **检索底线（无需 schema，先修基线失败项）**：给 semantic 加最低相似度/相对阈值（无答案空返回）；收紧 `searchMemories` 的关键词包含加分（去掉/限制泛词、短词、要求命中信息量或双信号）；重跑固定集直到三模式过门禁或记录差异；同时把 runner 的 `--report-only` 基线流程固化为之后的回归。改动：`lib/memory.mjs`（semantic/hybrid/keyword 排序），`scripts/memory-eval.mjs` 不改口径。
+2. **证据与 provenance（additive）**：`memory_evidence` + `memories.provenance` + 读写/search 返回标签、旧行 unknown；`remember` 校验 evidence/provenance（stated/observed/derived 需证据）；先写红测试再迁移。改动：`lib/memory.mjs`、`lib/index.js`、`test/`、`README.md` 字段说明。
+3. **时效/复核 + 现行过滤**：`scope/valid_until/review_by`；默认只现行、`status:all` 带 freshness 标签与 suppressed 计数；`review_by` 只提醒不失效；tool 参数/读侧字段；`memory-dream` 到期候选列表（只读）。改动：`lib/memory.mjs`、`lib/index.js`、`lib/memory-dream.mjs`。
+4. **写入口防静默覆盖**：`memory_relations` + 事务化 remember/replaces 校验/refutes/conflicts_with；update before 快照 + 乐观锁；dedupe 合并写 before；read 渲染 replaced/refuted。改动：`lib/memory.mjs`、`lib/index.js`、`test/`。
+
+**P1（有了 P0 与更多真实 case 后再做）**
+
+5. **使用反馈最小闭环**：`memory_usage` + replaces/refutes 自动负信号；`cited/outcome_good/outcome_bad` 去重落库；有界收缩乘子默认保守，先用行为验收/独立结果校准；不要把反馈暴露成"能刷分"的工具。改动：`lib/memory.mjs`、`lib/index.js`、新测试。
+6. **扩固定评测**：补真实用户问题（独立收集，不由实现者挑）、active-active 冲突、过期/反驳新语义、`memory-hit` 注入路径、memory_search 工具层截断；更好是双人标注/冻结版本。
+7. **行为级验收**：固定真实任务（含"复用旧判断/拒绝旧条/说清冲突/承认不知道"）与记忆开/关对照，Rubric 只收任务结果，不看条数/向量数。
+
+**P2（以后再说，先别做）**
+
+- 先别换 embedding 模型、加向量数据库/重排器、加新索引——当前同栈语义已能 0.92 top5，问题在排序/阈值/无答案与事实层，不在换模型。
+- 先别把原始证据全文、整段工具输出或二进制写入 SQLite/仓库；别在注入块里默认铺摘录。
+- 先别给 8511 条旧记忆批量补 provenance/证据（尤其别用模型猜）；不要自动归档/删除过期、重复、低使用条；不要自动解决冲突/latest-wins。
+- 先别把 `memory_feedback`/usage 做成绩效面板、不要统计 `shown`/条数/向量数当 KPI；没有外部结果的自我"有用"标签不计入质量。
+- 先别改 `self/memory.mjs` 兼容壳的默认 env 行为或依赖运行中改 env；任何 lib 改动按重启后生效验证，测试/评测只用临时副本，绝不拿 live 库试验。
+- 先别做 schema 迁移/上线；等 P0 红绿测试和备份回滚演练（含 hash/integrity）全部就绪再做。

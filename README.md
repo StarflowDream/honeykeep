@@ -64,6 +64,11 @@ node --test test/honeykeep.test.mjs
 ```
 
 测试只用临时 `HONEYKEEP_HOME`（空库），不碰 `~/.dsh/honeykeep`；覆盖：空目录初始化、CRUD、写入查重合并、不同项目/层级不合并、replaces、update/archive、memory_project、memory-hit、dream 扫描不崩、插件注册 6 工具。
+注意：宿主若已导出 `HONEYKEEP_DB` / `HONEYKEEP_VEC_DIR` / `HONEYKEEP_EMBED_DIR`，只设 `HONEYKEEP_HOME` 不够（`HONEYKEEP_DB > MEMORY_DB > HONEYKEEP_HOME`）；本测试已在 import 前把全部别名钉到临时目录（2026-12-17）。
+
+### 记忆升级审计与固定评测基线
+
+见 [docs/MEMORY-UPGRADE.md](docs/MEMORY-UPGRADE.md)：逐条差距表、最小增量设计（证据分层/时效复核/冲突取代/使用反馈）与真实快照基线。评测 runner 为 `scripts/memory-eval.mjs`（只读备份临时副本 + 临时向量/embed 副本 + 生产哈希守卫）；含真实查询文本的 `cases.json` 放临时/私有目录，不入本仓。
 
 ### live 数据副本兼容性 / 回滚演练
 
