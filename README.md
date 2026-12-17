@@ -14,7 +14,7 @@
 
 1. 把本目录放到 `~/.dsh/plugins-src/dsh-honeykeep`（或任意路径）。
 2. profile 的 `package.json`：`dependencies` 加 `"dsh-honeykeep": "file:<path>"`，`dsh.profile.bundles` 加 `"dsh-honeykeep"`。
-3. 重启/重载后：工具 `memory_search` / `memory_read` / `memory_remember` / `memory_update` / `memory_archive` / `memory_project` 可用（重名时自动退为 `ownmem_*`）。
+3. 重启/重载后：工具 `memory_search` / `memory_read` / `memory_remember` / `memory_update` / `memory_archive` / `memory_project` / `memory_feedback` 可用（重名时自动退为 `ownmem_*`）。
 
 ## CLI 用法
 
@@ -51,6 +51,7 @@ node lib/memory.mjs import <meow-memory.db>        # 可选：从旧 meow 记忆
 - 七层 `level`：`soul, user, project, fact, lesson, topic, rules`
 - 字段：`title / content / importance(1–4) / keywords[] / status(active|stale|archived) / project / subcategory / goal / corrected / replaced_by / refuted_by / last_verified_at / created_at / updated_at`
 - 2026-12-17 P0 ②-④ 增量可空列：`provenance / scope / valid_until / review_by`（旧库开库幂等 ALTER，不重写旧行）；新表 `memory_evidence`（指针 + ≤240 字短摘录 + sha256）与 `memory_relations`（replaces/refutes/conflicts_with）。
+- 2026-12-17 P1 使用反馈：新表 `memory_usage`（信号 `cited/outcome_good/outcome_bad/replaced/refuted`，权重由信号定；replaced/refuted 由 remember/update 自动记，cited/outcome 经 `memory_feedback` 或 `recordUsage` 记）；排序乘子 `1+0.10×usageScore`（∈[0.9,1.1]，60 天半衰，正信号单记忆 30 天最多 20 条），不复活非现行条；详见 `docs/MEMORY-UPGRADE.md` §10。
 - `memory_events`：只追加的 `upsert / update / archive` 事件；update/archive 带 `before/after` 快照。
 - 读取默认只取现行（active 且未过期、未被取代/反驳）；`status:'all'` 才带 `freshness/reviewDue` 标签并排后面；`review_by` 到期只提醒不失效；`stats()`/dream 给只读到期/复核候选计数。`memory_remember` 接受 `provenance/evidence/scope/valid_until/review_by/refutes/conflicts_with`；`memory_read` 返回分层元数据、证据指针与关系；详见 `docs/MEMORY-UPGRADE.md` §9。
 - **写入查重合并（保守版）**：同 `level` 同 `project`、内容归一（空白折叠）后完全相同 → 复用旧 id，关键词并集，importance 取大，记 `update {from:'remember-dedupe'}`；不自动合并近重复（交给 dream 扫描报告）。
@@ -61,11 +62,11 @@ node lib/memory.mjs import <meow-memory.db>        # 可选：从旧 meow 记忆
 ## 测试
 
 ```bash
-node --test                      # 自动发现：18 项单元测试 + live-copy-drill 无参空跑
+node --test                      # 自动发现：22 项单元测试 + live-copy-drill 无参空跑
 node --test test/honeykeep.test.mjs
 ```
 
-测试只用临时 `HONEYKEEP_HOME`（空库），不碰 `~/.dsh/honeykeep`；覆盖：空目录初始化、CRUD、写入查重合并、不同项目/层级不合并、replaces、update/archive、memory_project、memory-hit、dream 扫描不崩、插件注册 6 工具。
+测试只用临时 `HONEYKEEP_HOME`（空库），不碰 `~/.dsh/honeykeep`；覆盖：空目录初始化、CRUD、写入查重合并、不同项目/层级不合并、replaces、update/archive、memory_project、memory-hit、dream 扫描不崩、插件注册 7 工具（含 `memory_feedback`）、迁移/证据/时效/关系事务/乐观锁、usage 反馈闭环与有界排序。
 注意：宿主若已导出 `HONEYKEEP_DB` / `HONEYKEEP_VEC_DIR` / `HONEYKEEP_EMBED_DIR`，只设 `HONEYKEEP_HOME` 不够（`HONEYKEEP_DB > MEMORY_DB > HONEYKEEP_HOME`）；本测试已在 import 前把全部别名钉到临时目录（2026-12-17）。
 
 ### 记忆升级审计与固定评测基线

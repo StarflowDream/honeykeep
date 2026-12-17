@@ -480,3 +480,100 @@ node scripts/memory-eval.mjs --live-db ... --vec-file ... --embed-dir ... --case
 - **未改**：`memory-hit.mjs` 尚未按新时效过滤，也不输出 provenance/证据摘要；`searchMemoriesSemantic` 的 archived/stale 向量缺席（见 §9.2）；scope 未做自动过滤；`importMeow` 旧导入路径不写 provenance（旧批量导入仍 unknown）；没有迁移/回填 8512 条旧数据（保持 NULL→unknown）。
 - **未验证**：新关系/证据/时效字段尚未在真实 DSH 宿主加载后的活运行上端到端跑（本会话禁止重启/改活库）；`dsh-memory-own` 实际工具 schema 校验器对新 `anyOf` 日期/evidence 参数尚未端到端验证（工具 execute 已单测）；性能（每行 annotate 多查两次 DB）未压测；语义模式带 `status:'all'` 的 archived/stale 覆盖与旧 `checks/memory-*.check.mjs` 本体的兼容性未跑（仅临时副本 fixture 探针）。
 - **口径提醒**：评测的 `forbiddenHits=0/9` 只说明 archived/stale 旧条被默认过滤；本轮新增的 active-but-expired/refuted 分层还没有加入 31 固定 case（当前 31 case 仍只有 archived/stale 旧条作为反例）；下一轮扩评测应加 expired/refuted/active-active conflict 的真实 case，并独立收集查新阈值 holdout。
+
+## 10. P1 实现：`memory_usage` 使用反馈闭环 + 行为级合成回放（2026-12-17 12:05）
+
+> 范围：仍只改 clean 仓（`lib/memory.mjs`、`lib/index.js`、`test/honeykeep.test.mjs`、`scripts/memory-behavior-eval.mjs`、README、本文）。**没有**在活库/生产上建 `memory_usage`、没有灌任何真实反馈、没有重启/改插件/profile/`checks`/`self`。活库现值以跑前实测为准：8512 memories / 25555 events，sha256 `7cffb56438c904be2ece9da81e3470bfd55afabeb723b55d6a244c6349ed863c`，向量 `7896160707e4f96c59f2c1de0f49bda0cc69b90edbc9c439872a1f11d5e17823`；本轮全部测试/评测前后相等。
+
+### 10.1 Schema（additive；`ensureSchema` 里 `CREATE TABLE IF NOT EXISTS`）
+
+```sql
+CREATE TABLE IF NOT EXISTS memory_usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  memory_id TEXT NOT NULL,
+  signal TEXT NOT NULL CHECK (signal IN ('cited','outcome_good','outcome_bad','replaced','refuted')),
+  source TEXT NOT NULL,             -- agent/user/verifier/task_result/runtime/system/remember-replaces/remember-refutes/update-memory
+  weight REAL NOT NULL,             -- 由 signal 决定，不接受调用方传权重
+  created_at INTEGER NOT NULL,      -- ms
+  task_id TEXT, turn_id TEXT, outcome TEXT, evidence TEXT,
+  source_session TEXT,
+  query_hash TEXT,                  -- 仅调用方哈希指纹（可选）；不接收/不存 query 原文
+  meta TEXT,                        -- 可选小 JSON（≤1000 字符；不含正文/摘录）
+  dedupe_key TEXT NOT NULL UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_usage_memory ON memory_usage(memory_id, created_at);
+```
+
+旧库/活库上的 `memories` 22 列、`memory_evidence`、`memory_relations` 不改；`memory_usage` 仅在新代码 `open()` 的 `ensureSchema` 首次打开时创建。本轮测试/评测只在临时副本上打开过新代码，生产库仍是 5 表（memories/memory_events/memory_evidence/memory_relations/sqlite_sequence），**尚无 memory_usage**。
+
+### 10.2 信号、来源、权重与拒收规则
+
+| signal | weight | 记录方式 | 来源/证据规则 |
+|---|---|---|---|
+| `replaced` | -1.0 | 自动：`rememberMemory({replaces:[...]})` 每条旧条；`updateMemory` 使 `replaced_by` 变化时也补记（`source=update-memory`） | `source` 自动 `remember-replaces` / `update-memory`；强负，不封顶（保留审计） |
+| `refuted` | -1.0 | 自动：`rememberMemory({refutes:[...]})`；`updateMemory` 使 `refuted_by` 变化时补记 | `source` 自动 `remember-refutes` / `update-memory`；强负，不封顶 |
+| `outcome_bad` | -1.0 | 显式 `recordUsage` / `memory_feedback` | **必须** `source ∈ {user, verifier, task_result}` 且 `evidence` 非空（≤1000 字符）；否则抛错拒收；`agent` 自评拒收 |
+| `outcome_good` | +1.0 | 显式 `recordUsage` / `memory_feedback` | 同上：外部可核对 `source ∈ {user, verifier, task_result}` + 非空 `evidence`；`source` 缺省/`agent`/`unknown` 拒收 |
+| `cited` | +0.25 | 显式 `recordUsage` / `memory_feedback`（弱正：仅"当轮确实引用了"） | `source` 缺省 `agent`；按 `(memory_id, task_id, turn_id, query_hash)` 去重；不单独当正确性 |
+
+- `replaced`/`refuted` **不是**工具参数；只能由写入口自动记或库函数 `recordUsage` 显式记（供测试/审计）。dedupe 查重合并**不记任何 usage**（单测断言 `getUsage(d.id).length===0`）。
+- 去重键：`cited` = sha256(`cited|memory|task|turn|query_hash`)；`outcome_*` = sha256(`signal|memory|task|evidence`)；`replaced/refuted` = sha256(`signal|memory|taskId(新条id)`)。重复插入返回 `{ok:true, added:false, duplicate:true, id}`，不新增行。
+- **防刷分封顶**：同一记忆 30 天内 `weight>0` 的信号（`cited`+`outcome_good`）最多计 20 条；再记返回 `{ok:true, added:false, capped:true}`，不新增；负信号不受封顶（不会因别人刷正分就丢掉 replaced/refuted/outcome_bad 审计）。
+- 无记忆 id → `{ok:false, reason:'memory_not_found'}`（不抛）；非法 signal/坏 source/空 evidence/坏 meta 等 → 抛 Error（工具调用 reject）；`memory_feedback` schema 额外限定 signal 只暴露 `cited/outcome_good/outcome_bad`，source enum `agent/user/verifier/task_result/runtime`，outcome 的 source 在 execute/库层再校验。
+- 同 `task_id` + `evidence` 的重复 outcome 去重；同 task/turn/query_hash 的 `cited` 去重；不同 task_id 不同 evidence 才计新条（上限 20）。
+
+### 10.3 API / 工具 / 返回字段
+
+- **`lib/memory.mjs` 新增导出**：
+  - `recordUsage({ memoryId, signal, source?, taskId?, turnId?, outcome?, evidence?, sourceSession?, queryHash?, meta?, dbFile? }, dbFile?)` → `{ok, id?, added?, duplicate?, capped?, signal?, weight?, usageScore?, reason?}`；也接受 snake_case `memory_id/task_id/turn_id/source_session/query_hash`。
+  - `getUsage(memoryId, dbFile=DEFAULT_DB, {limit})` → `memory_usage` 行（不含原始 query；含 `id, memory_id, signal, source, weight, created_at, task_id, turn_id, outcome, evidence, source_session, query_hash, meta`）。
+  - `getUsageScore(memoryId, dbFile=DEFAULT_DB, now=Date.now())` → `{score ∈ [-1,1], multiplier ∈ [0.9,1.1], count}`。
+  - `stats()` 新增 `usage`（`memory_usage` 行数）；`getUsageScore`/`usageScoresFor` 只读。
+- **工具层 `lib/index.js`**：新增第 7 个工具 **`memory_feedback`**（在 `apply()` 末尾注册；`memory_search/read/remember/update/archive/project` 6 个旧工具名称与旧参数不变）。参数：`id` 必填、`signal ∈ {cited, outcome_good, outcome_bad}` 必填、`source/source enum`、`task_id`、`turn_id`、`outcome`、`evidence`、`source_session`、`query_hash`、`meta`（object）。返回同上并附 `usageScore/usageMultiplier`（ok 时）；描述写明弱/强信号、外部来源+证据硬规则、去重、30 天正信号封顶/60 天半衰、乘子有界、不复活非现行、不存 query 原文、防刷分边界。
+  - `memory_search` 结果/ `memory_read` 增加可选 `usageScore` 字段；当 `usageScore≠0` 时搜索行另带 `usageAdjustedScore`（原始 `semanticScore`/`score` 仍是真实相关性，不被 usage 改写；`usageAdjustedScore` 仅展示乘子后的有效分）。
+  - 注册数从 6→7；外部若有"恰好 6 个工具"的判据需按 additive 更新（旧 6 工具均保持）。`memory_feedback.execute` 对 memory_not_found 返回 `ok:false`，对 schema/语义非法抛错。
+
+### 10.4 有界排序（公式与落点）
+
+- 归一化：对每条记忆取 `memory_usage` 行，`decay = 0.5^(age_days/60)`，`raw = Σ weight_i·decay_i`，`den = USAGE_M0(5) + Σ decay_i`，`usage = clamp(raw/den, -1, 1)`；`multiplier = 1 + USAGE_ALPHA(0.10) × usage` ∈ **[0.9, 1.1]**。`cited` 单独最多把 usage 推到 ~0.05（弱）；需要外部可核对 `outcome_good` 才有明显提升。
+- **keyword**：`eff = rawLexScore × multiplier`，按 current 组内 `eff` 降序（并列再 updated_at、raw score）后取 top-k；无 usage 时 multiplier=1，顺序/分数与 P0 完全相同。
+- **semantic**：`rankScore = semanticScore + 0.10×词面覆盖率`（P0 ① 的重排分）；`eff = rankScore × multiplier`；仍先按 `semanticScore >= 最低分` 过滤、再 current 组优先排序取 top-k。返回 `semanticScore` 为原余弦；`usageAdjustedScore` 仅展示。
+- **hybrid**：keyword/semantic 子通道在计算排序时传 `_noUsage:true`，**先取纯相关性的 rank/RRF**（`score` 原始 RRF），最终 `eff = rrfScore × multiplier` 排序；usage 不会在通道排序和最终融合里被算两遍。RRF `score` 原始值保留。
+- **硬过滤优先**：usage 不参与 `isCurrentRow`/`status:'all'`/project/level/days 过滤；被取代/被反驳/过期永远不因正 usage 复活；`status:'all'` 中 non-current 组仍在 current 组之后（即使 usage 高）。`usage_bad` 只让现行条乘子最低 0.9，不能把高相关条压到明显低相关条之后（±10% 有界）。
+- 输出：`usageScore` 为四舍五入 4 位；`usageAdjustedScore` 4 位；无 usage（或 `_noUsage`）不附 usage 字段，保证旧结果字段兼容；`stats()` 计数 `usage` 供只读观察。
+- **局限**：无真实行为数据验证这些权重/m0/半衰期；当前只是工程默认 + 合成回放；`source/evidence` 只做字符串规则校验，**不 cryptographic 验证**（调用方若伪造 `verifier`+evidence 仍可刷，真实接入需由 verifier/宿主签发结果或独立审计）；`memory-hit`、`memory-dream`、`memory_evidence` 重生成不消费 usage；`recordUsage` 允许直接写 `replaced/refuted` 仅用于库/测试，工具不暴露。
+
+### 10.5 测试 / 评测 / 守卫（实跑）
+
+- `node --test test/honeykeep.test.mjs`：**22/22 pass**（P0 18 项 + P1 4 项：memory_usage 迁移/自动 replaced/refuted/dedupe 不误记；cited 去重/outcome 无外部来源拒收/正信号 20 条封顶；近并列 feedback 翻转+乘子界+不复活 expired+大相关差距不反转；memory_feedback 工具与 search/read usage 字段）。注意旧插件注册断言由"6 工具"改为"7 工具（含 memory_feedback）"。
+- `node --test`：**23/23 pass**（22 单元 + `live-copy-drill` 无参空跑）。
+- **31 题门禁（P1 后、usage 表为空）**：只读备份临时副本重跑，报告 `default-workspace/tmp/honeykeep-mem-audit/baseline-report-after-p1.json`（同时复制为 `behavior-gate-report.json`）。指标与 P0b 完全一致：
+
+| mode | hit@1 | hit@5 | 错引 top1 | forbidden | scopeLeak | noAnswerFP | 延迟 first/p50/p95 (ms) | 门禁 |
+|---|---|---|---|---|---|---|---|---|
+| keyword | 0.72 (18/25) | 0.80 (20/25) | 0.20 (5/25) | 0/9 | 0 | 0/6 | 326.8 / 110.5 / 133.0 | **PASS**（压线） |
+| hybrid | 0.88 (22/25) | 0.88 (22/25) | 0.04 (1/25) | 0/9 | 0 | 0/6 | 654.5 / 297.9 / 342.2 | **PASS** |
+| semantic | 0.88 (22/25) | 1.00 (25/25) | 0.12 (3/25) | 0/9 | 0 | 0/6 | 171.3 / 172.7 / 194.2 | **PASS** |
+
+  - runner `liveUnchanged=true`；跑前跑后活库 `7cffb564…`（8512/25555）、向量 `78961607…` 相等；活库 schema 仍 **5 表（无 memory_usage）**，临时副本上迁移后才带 usage 表。**没有向生产写 usage 行**。
+  - 语义 usage 代码路径在临时副本上单独探针（`probe-sem-usage.mjs`，env 钉 temp）：给 ph-01 正确条记 1 条 `outcome_good` 后，下一轮 semantic top5 中该条 `usageScore=0.1667`、其余 0，原 `semanticScore=0.641` 保留；usage 表 1 行在临时库。
+- **行为级合成回放**（`scripts/memory-behavior-eval.mjs`，报告 `default-workspace/tmp/honeykeep-mem-audit/behavior-replay-report.json`，stdout `behavior-replay-stdout.txt`）：**不是真人任务验收**：仅 2 条合成记忆（同关键词/标题、B 较新）+ 1 条训练查询 + 4 条同义 holdout 查询，keyword 模式（hybrid 在无 embed 临时环境退化为 keyword 参考）。先检索 → 在训练查询选对 A → 记 1 条 `cited` + 3 条外部 verifier `outcome_good` → 再检索同义 holdout：
+
+| 指标（4 holdout） | before | after | delta |
+|---|---|---|---|
+| keyword NDCG@5 | 0.6309 | 1.0000 | +0.3691 |
+| keyword MRR@5 | 0.5000 | 1.0000 | +0.5000 |
+| keyword precision@1 / top1命中 | 0 / 0 | 1 / 1 | +1 / +1 |
+| keyword top5 hit | 1.0 | 1.0 | 0 |
+| hybrid（keyword 退化）NDCG@5 / MRR / prec@1 | 0.6309 / 0.5 / 0 | 1.0 / 1 / 1 | 同 keyword |
+
+  - 反馈后 A 的 `{score:0.3611, multiplier:1.0361, count:4}`；脚本断言 `checks` 全 true、`pass:true`、退出 0。该数字是合成机制验证（A/B 原始相关度完全并列，反馈只改并列序），**不能**当作真实任务/线上行为收益；没有随机对照、没有真实用户样本、没有泛化到未见主题的测试。
+  - 回放与 gate 报告分别在 `tmp/honeykeep-mem-audit/behavior-replay-report.json` 与 `behavior-gate-report.json`；`baseline-report-after-p1.json` 与 `baseline-report-after-p0b.json` 指标一致。
+
+### 10.6 未做 / 边界（P1）
+
+- 未在活库应用 `memory_usage` DDL（新代码下次重启/打开时才建）；未重启；未给真实记忆记任何反馈；生产库实测仍为迁移后 5 表，尚无 `memory_usage`。
+- 未做真实行为级验收（只在合成 A/B/4 查询上回放）；未用真实 31 题做"给正反馈后 NDCG"（因为 25 可答题目标各不相同，反馈只轻微影响同主题查询，且不应在测试集上自证）；无独立标注者、无 holdout 收集、无真人任务结果。
+- `source/evidence` 仅是枚举+非空规则；没有 verifier 签名/任务系统凭据绑定；没有 rate-limit 之外的来源层信誉；没有防止调用方伪造外部证据的真实边界（接入真实 verifier 时需签名/来源校验）。
+- `memory_feedback` 为第 7 个工具：同时依赖"恰好 6 工具"的旧 workspace 判据需更新（`checks/memory-tools.check.mjs` 等不在本轮可改范围，未动）；旧 6 工具的参数/返回保持兼容。
+- `memory-hit` 注入、`memory-dream`、`provenance/evidence` 重生成仍不消费 usage；`recordUsage` 是单人本地信任模型；no multi-user isolation。
