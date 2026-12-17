@@ -59,10 +59,21 @@ node lib/memory.mjs import <meow-memory.db>        # 可选：从旧 meow 记忆
 ## 测试
 
 ```bash
-node --test test/
+node --test                      # 自动发现：9 项单元测试 + live-copy-drill 无参空跑
+node --test test/honeykeep.test.mjs
 ```
 
 测试只用临时 `HONEYKEEP_HOME`（空库），不碰 `~/.dsh/honeykeep`；覆盖：空目录初始化、CRUD、写入查重合并、不同项目/层级不合并、replaces、update/archive、memory_project、memory-hit、dream 扫描不崩、插件注册 6 工具。
+
+### live 数据副本兼容性 / 回滚演练
+
+需要一个真实数据库路径（**不写死、不入仓**）；脚本用只读连接 + SQLite 在线备份把快照放到 `os.tmpdir()`，只对临时副本做写入/归档演练，最后校验源库 sha256/大小/mtime 未变，结束后清理临时目录。输出只含 schema 元数据、计数和 PASS/FAIL，不打印记忆正文。
+
+```bash
+node test/live-copy-drill.mjs --source <path-to-memory.db> [--live-module <path-to-old-memory.mjs>]
+```
+
+切换步骤、差异清单、风险、备份/回滚/验收命令见 [docs/LIVE-CUTOVER.md](docs/LIVE-CUTOVER.md)。该方案只是文档与副本演练，脚本不会修改源库或执行切换。
 
 ## 已知限制 / 未验证
 
